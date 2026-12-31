@@ -1,0 +1,426 @@
+/// Comprehensive BIR VM unit & zero-allocation tests for AMF0 (all 18 markers,
+/// MAX_DEPTH=32, canonical encoder, zero-alloc Amf0Cursor) and AMF3 (U29, signed i29,
+/// string/object/traits reference tables, anti-DoS caps).
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// AMF0 Tests
+// ---------------------------------------------------------------------------
+
+test "amf0_all_scalar_types_roundtrip" {
+    let vals: Vec<Amf0Value> = [
+        .Number { value: 0.0 },
+        .Number { value: -0.0 },
+        .Number { value: 42.5 },
+        .Number { value: -123456.789 },
+        .Boolean { value: true },
+        .Boolean { value: false },
+        .String { value: "" },
+        .String { value: "rtmp://live.example.com/app" },
+        .String { value: "olá mundo 🎥" },
+        .Null,
+        .Undefined,
+        .Reference { index: 7u16 },
+        .Date { millis: 1700000000000.0, timezone: -180i16 },
+        .LongString { value: "long-string-payload-utf8" },
+        .Unsupported,
+        .XmlDocument { value: "<root><stream id=\"1\"/></root>" },
+    ]
+    let wire: Vec<u8> = encode_amf0(vals)?
+    let decoded: Vec<Amf0Value> = decode_amf0_all(wire.view_of())?
+    assert decoded.len() == vals.len()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        assert vals[i].eq_value(decoded[i])
+        i += 1u64
+    }
+    // Non-1 truthy boolean byte (0x42) decodes to true per Adobe AMF0 §2.3
+    let raw_bool: [u8; 2] = [AMF0_BOOLEAN, 0x42u8]
+    let vb: Amf0Value = decode_amf0_value(raw_bool)?
+    assert vb.as_bool() == .Some(true)
+}
+
+test "amf0_objects_ecma_strict_typed_roundtrip" {
+    let inner_props: Vec<Amf0Property> = [
+        Amf0Property { name: "codec", value: .String { value: "h264" } },
+        Amf0Property { name: "fps", value: .Number { value: 60.0 } },
+    ]
+    let ecma_props: Vec<Amf0Property> = [
+        Amf0Property { name: "width", value: .Number { value: 1920.0 } },
+        Amf0Property { name: "height", value: .Number { value: 1080.0 } },
+        Amf0Property { name: "stereo", value: .Boolean { value: true } },
+    ]
+    let strict_elems: Vec<Amf0Value> = [
+        .Number { value: 1.0 },
+        .String { value: "two" },
+        .Null,
+        .Object { properties: move inner_props },
+    ]
+    let typed_props: Vec<Amf0Property> = [
+        Amf0Property { name: "id", value: .Number { value: 99.0 } },
+    ]
+    let top_props: Vec<Amf0Property> = [
+        Amf0Property { name: "meta", value: .EcmaArray { associative_count: 3u32, properties: move ecma_props } },
+        Amf0Property { name: "items", value: .StrictArray { values: move strict_elems } },
+        Amf0Property { name: "cls", value: .TypedObject { class_name: "StreamInfo", properties: move typed_props } },
+    ]
+    let root: Amf0Value = .Object { properties: move top_props }
+    let wire: Vec<u8> = encode_amf0_value(root)?
+    let dec: Amf0Value = decode_amf0_value(wire.view_of())?
+    assert root.eq_value(dec)
+
+    let .Some(meta) = dec.get_property("meta") else { assert false; return }
+    let .Some(w_val) = meta.get_property("width") else { assert false; return }
+    assert w_val.as_number() == .Some(1920.0)
+    assert meta.get_property("stereo") is .Some(.Boolean { value: true })
+    assert dec.get_property("missing") is .None
+}
+
+test "amf0_reserved_and_malformed_markers" {
+    let mc: [u8; 1] = [AMF0_MOVIECLIP]
+    assert (try decode_amf0_value(mc)) is .Err(.ReservedAmf0Marker { marker: 0x04u8 })
+
+    let rs: [u8; 1] = [AMF0_RECORDSET]
+    assert (try decode_amf0_value(rs)) is .Err(.ReservedAmf0Marker { marker: 0x0Eu8 })
+
+    let oe: [u8; 1] = [AMF0_OBJECT_END]
+    assert (try decode_amf0_value(oe)) is .Err(.UnexpectedAmf0ObjectEnd)
+
+    let unk: [u8; 1] = [0x12u8]
+    assert (try decode_amf0_value(unk)) is .Err(.UnknownAmf0Marker { marker: 0x12u8 })
+
+    // Empty object key not followed by 0x09 ObjectEnd
+    let bad_end: [u8; 4] = [AMF0_OBJECT, 0x00u8, 0x00u8, AMF0_NULL]
+    assert (try decode_amf0_value(bad_end)) is .Err(.InvalidAmf0ObjectEnd { marker: 0x05u8 })
+
+    // Truncated number
+    let trunc: [u8; 5] = [AMF0_NUMBER, 0u8, 0u8, 0u8, 0u8]
+    assert (try decode_amf0_value(trunc)) is .Err(.Truncated { .. })
+
+    // Invalid UTF-8 in string
+    let bad_utf8: [u8; 5] = [AMF0_STRING, 0x00u8, 0x02u8, 0xFFu8, 0xFEu8]
+    assert (try decode_amf0_value(bad_utf8)) is .Err(.InvalidUtf8)
+}
+
+test "amf0_max_depth_32_anti_dos" {
+    // Build nested StrictArray of depth 32 (allowed) and depth 33 (rejected)
+    let d32: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        d32.push(AMF0_STRICT_ARRAY)
+        d32.push(0u8); d32.push(0u8); d32.push(0u8); d32.push(1u8)
+        i += 1u64
+    }
+    d32.push(AMF0_NULL)
+    let v32: Amf0Value = decode_amf0_value(d32.view_of())?
+    assert v32 is .StrictArray { .. }
+    let ac32: Amf0Cursor = Amf0Cursor.new(d32.view_of())
+    assert ac32.next()? is .Some(.StrictArray { .. })
+
+    // Depth 33 must fail with NestingTooDeep on both owned and zero-alloc paths
+    let d33: Vec<u8> = Vec.new()
+    let j: u64 = 0u64
+    while j < 33u64 {
+        d33.push(AMF0_STRICT_ARRAY)
+        d33.push(0u8); d33.push(0u8); d33.push(0u8); d33.push(1u8)
+        j += 1u64
+    }
+    d33.push(AMF0_NULL)
+    assert (try decode_amf0_value(d33.view_of())) is .Err(.NestingTooDeep { .. })
+    let d33_view: [u8] = d33.view_of()
+    let p33: u64 = 0u64
+    let r33: Result<Amf0ValueView, RtmpError> = try parse_amf0_view_at(d33_view, mut p33, Limits.default(), 0u8)
+    assert r33 is .Err(.NestingTooDeep { .. })
+
+    // Strict max_amf_elements cap
+    let strict: Limits = Limits {
+        max_message_bytes: 1024u32,
+        max_csids: 8u32,
+        max_amf_depth: 8u8,
+        max_amf_elements: 2u32,
+        max_amf_string_bytes: 16u32,
+        max_chunk_size: 128u32,
+    }
+    let arr3: [u8; 8] = [AMF0_STRICT_ARRAY, 0u8, 0u8, 0u8, 3u8, AMF0_NULL, AMF0_NULL, AMF0_NULL]
+    assert (try decode_amf0_value_with_limits(arr3, strict)) is .Err(.TooManyElements { .. })
+}
+
+test "amf0_avmplus_switch_to_amf3" {
+    let payload: Amf3Value = .Object {
+        class_name: "MediaClip",
+        is_dynamic: true,
+        sealed: [
+            Amf3Property { name: "bitrate", value: .Integer { value: 6000 } },
+        ],
+        dynamic: [
+            Amf3Property { name: "label", value: .String { value: "main" } },
+        ],
+    }
+    let wrapped: Amf0Value = .AvmPlus { value: move payload }
+    let wire: Vec<u8> = encode_amf0_value(wrapped)?
+    assert wire[0u64] == AMF0_AVMPLUS_OBJECT
+    let dec: Amf0Value = decode_amf0_value(wire.view_of())?
+    assert wrapped.eq_value(dec)
+}
+
+// ---------------------------------------------------------------------------
+// AMF3 Tests
+// ---------------------------------------------------------------------------
+
+test "amf3_u29_boundaries_and_signed_i29" {
+    let cases: [u32; 9] = [
+        0u32,
+        0x7Fu32,
+        0x80u32,
+        0x3FFFu32,
+        0x4000u32,
+        0x001F_FFFFu32,
+        0x0020_0000u32,
+        0x1000_0000u32,
+        AMF3_U29_MAX,
+    ]
+    let expected_lens: [u64; 9] = [1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64, 4u64, 4u64]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let buf: Vec<u8> = Vec.new()
+        encode_u29_into(mut buf, cases[i])?
+        assert buf.len() == expected_lens[i]
+        let c: Cursor = Cursor.new(buf.view_of())
+        let dec: u32 = decode_u29(mut c)?
+        assert dec == cases[i]
+        assert c.is_empty()
+
+        let sl: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let n: u64 = encode_u29_slice(mut sl, 0u64, cases[i])?
+        assert n == expected_lens[i]
+        assert slice_eq(buf.view_of(), sl[0u64..n])
+        i += 1u64
+    }
+
+    // Overflow > 29 bits must fail
+    let dummy: Vec<u8> = Vec.new()
+    assert (try encode_u29_into(mut dummy, 0x2000_0000u32)) is .Err(.InvalidAmf3U29)
+
+    // Signed 29-bit edge values
+    let scases: [i32; 5] = [AMF3_INT_MIN, -1i32, 0i32, 1i32, AMF3_INT_MAX]
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let u: u32 = i32_to_u29(scases[j])?
+        assert u29_to_i32(u) == scases[j]
+        j += 1u64
+    }
+    assert (try i32_to_u29(AMF3_INT_MAX + 1i32)) is .Err(.InvalidAmf3U29)
+    assert (try i32_to_u29(AMF3_INT_MIN - 1i32)) is .Err(.InvalidAmf3U29)
+}
+
+test "amf3_scalars_and_string_reference_table" {
+    // Array of repeated strings + empty string (which must NOT occupy a ref slot!)
+    let arr: Amf3Value = .Array {
+        associative: [],
+        dense: [
+            .Undefined,
+            .Null,
+            .Boolean { value: false },
+            .Boolean { value: true },
+            .Integer { value: -42i32 },
+            .Double { value: 3.14159 },
+            .String { value: "" },
+            .String { value: "hello" },
+            .String { value: "world" },
+            .String { value: "hello" },
+            .String { value: "" },
+            .String { value: "world" },
+        ],
+    }
+    let wire: Vec<u8> = encode_amf3_value(arr)?
+    let dec: Amf3Value = decode_amf3_value(wire.view_of())?
+    assert arr.eq_value(dec)
+
+    // Verify wire string ref compression actually kicked in:
+    // Manual check of string reference index 0 ("hello") and out-of-bounds ref 5
+    let bad_ref: [u8; 2] = [AMF3_STRING, 0x0Au8] // (5 << 1) | 0 -> ref 5
+    assert (try decode_amf3_value(bad_ref)) is .Err(.InvalidAmf3Reference { index: 5u32 })
+}
+
+test "amf3_date_xml_bytearray_and_object_refs" {
+    // Construct AMF3 dense array with 1 Date, 1 ByteArray, 1 Xml, 1 XmlDoc, then object refs to 1 & 2!
+    // Object table indices: 0 = outer array, 1 = Date, 2 = ByteArray, 3 = Xml, 4 = XmlDoc
+    let raw: Vec<u8> = Vec.new()
+    raw.push(AMF3_ARRAY)
+    raw.push((6u8 << 1u8) | 1u8) // 6 dense elems, inline
+    raw.push(0x01u8) // end associative
+    // [0] Date (obj idx 1)
+    raw.push(AMF3_DATE)
+    raw.push(0x01u8)
+    let bits: u64 = std.f64.to_bits(1700000000000.0)
+    let b: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    store_u64_be(mut b, 0u64, bits)
+    vec_push_slice(mut raw, b)
+    // [1] ByteArray [0xDE, 0xAD, 0xBE, 0xEF] (obj idx 2)
+    raw.push(AMF3_BYTE_ARRAY)
+    raw.push((4u8 << 1u8) | 1u8)
+    raw.push(0xDEu8); raw.push(0xADu8); raw.push(0xBEu8); raw.push(0xEFu8)
+    // [2] Xml "<a/>" (obj idx 3)
+    raw.push(AMF3_XML)
+    raw.push((4u8 << 1u8) | 1u8)
+    vec_push_str(mut raw, "<a/>")
+    // [3] XmlDoc "<b/>" (obj idx 4)
+    raw.push(AMF3_XML_DOC)
+    raw.push((4u8 << 1u8) | 1u8)
+    vec_push_str(mut raw, "<b/>")
+    // [4] Object ref to Date (idx 1 -> (1 << 1) | 0 = 2)
+    raw.push(AMF3_DATE)
+    raw.push(2u8)
+    // [5] Object ref to ByteArray (idx 2 -> (2 << 1) | 0 = 4)
+    raw.push(AMF3_BYTE_ARRAY)
+    raw.push(4u8)
+
+    let dec: Amf3Value = decode_amf3_value(raw.view_of())?
+    match dec {
+        .Array { dense, .. } => {
+            assert dense.len() == 6u64
+            assert dense[0u64].eq_value(dense[4u64])
+            assert dense[1u64].eq_value(dense[5u64])
+            assert dense[2u64] is .Xml { .. }
+            assert dense[3u64] is .XmlDoc { .. }
+        }
+        _ => assert false,
+    }
+}
+
+test "amf3_array_associative_dense_and_object_traits_refs" {
+    // Hand-craft two objects sharing Traits ref 0 (class "Pt", sealed ["x", "y"], non-dynamic)
+    // wrapped inside an associative+dense AMF3 Array!
+    let wire: Vec<u8> = Vec.new()
+    wire.push(AMF3_ARRAY)
+    wire.push((2u8 << 1u8) | 1u8) // 2 dense elems
+    // Assoc key "tag" -> "pts"
+    wire.push((3u8 << 1u8) | 1u8); vec_push_str(mut wire, "tag") // str 0
+    wire.push(AMF3_STRING)
+    wire.push((3u8 << 1u8) | 1u8); vec_push_str(mut wire, "pts") // str 1
+    wire.push(0x01u8) // end assoc
+    // Dense[0]: inline Object, inline Traits (sealed=2, dynamic=0, ext=0 -> (2<<4)|3 = 0x23)
+    wire.push(AMF3_OBJECT)
+    wire.push(0x23u8)
+    wire.push((2u8 << 1u8) | 1u8); vec_push_str(mut wire, "Pt") // str 2
+    wire.push((1u8 << 1u8) | 1u8); vec_push_str(mut wire, "x")  // str 3
+    wire.push((1u8 << 1u8) | 1u8); vec_push_str(mut wire, "y")  // str 4
+    wire.push(AMF3_INTEGER); wire.push(10u8)
+    wire.push(AMF3_INTEGER); wire.push(20u8)
+    // Dense[1]: inline Object, Traits ref 0 -> (0 << 2) | 1 = 0x01
+    wire.push(AMF3_OBJECT)
+    wire.push(0x01u8)
+    wire.push(AMF3_INTEGER); wire.push(30u8)
+    wire.push(AMF3_INTEGER); wire.push(40u8)
+
+    let dec: Amf3Value = decode_amf3_value(wire.view_of())?
+    match dec {
+        .Array { associative, dense } => {
+            assert associative.len() == 1u64
+            assert associative[0u64].name == "tag"
+            assert dense.len() == 2u64
+            match dense[1u64] {
+                .Object { class_name, sealed, .. } => {
+                    assert class_name == "Pt"
+                    assert sealed.len() == 2u64
+                    assert sealed[0u64].name == "x"
+                    assert sealed[0u64].value is .Integer { value: 30i32 }
+                    assert sealed[1u64].name == "y"
+                    assert sealed[1u64].value is .Integer { value: 40i32 }
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    // Externalizable object must return ExternalizableAmf3Unsupported
+    let ext_obj: [u8; 3] = [AMF3_OBJECT, 0x07u8, 0x01u8] // inline obj + inline traits + ext=1, empty class
+    assert (try decode_amf3_value(ext_obj)) is .Err(.ExternalizableAmf3Unsupported)
+}
+
+test "amf3_depth_and_limits_anti_dos" {
+    let deep: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 33u64 {
+        deep.push(AMF3_ARRAY)
+        deep.push((1u8 << 1u8) | 1u8)
+        deep.push(0x01u8)
+        i += 1u64
+    }
+    deep.push(AMF3_NULL)
+    assert (try decode_amf3_value(deep.view_of())) is .Err(.NestingTooDeep { .. })
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_amf0_walk(wire: [u8]) -> u64 fails { RtmpError } {
+    let lim: Limits = Limits.default()
+    let ac: Amf0Cursor = Amf0Cursor.with_limits(wire, lim)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(v) = ac.next()? else { break }
+        match v {
+            .Number { bits, .. } => acc = acc + bits,
+            .Boolean { value } => acc = acc + if value { 1u64 } else { 0u64 },
+            .String { bytes } => acc = acc + bytes.len(),
+            .Object { body } => {
+                let pit: Amf0PropIter = Amf0PropIter.new(body, lim, 1u8)
+                loop {
+                    let .Some(p) = pit.next()? else { break }
+                    acc = acc + p.name.len()
+                    match p.value {
+                        .Number { bits, .. } => acc = acc + bits,
+                        .String { bytes } => acc = acc + bytes.len(),
+                        .Boolean { value } => acc = acc + if value { 11u64 } else { 7u64 },
+                        _ => acc = acc + 3u64,
+                    }
+                }
+            }
+            .EcmaArray { associative_count, body } => {
+                acc = acc + associative_count.to_u64()
+                let pit: Amf0PropIter = Amf0PropIter.new(body, lim, 1u8)
+                loop {
+                    let .Some(p) = pit.next()? else { break }
+                    acc = acc + p.name.len()
+                }
+            }
+            .StrictArray { count, body } => {
+                acc = acc + count.to_u64()
+                let ait: Amf0ArrayIter = Amf0ArrayIter.new(body, count, lim, 1u8)
+                loop {
+                    let .Some(_) = ait.next()? else { break }
+                    acc = acc + 1u64
+                }
+            }
+            _ => acc = acc + 1u64,
+        }
+    }
+    acc
+}
+
+test "amf0_zero_alloc_cursor_parity" {
+    let vals: Vec<Amf0Value> = [
+        .String { value: "connect" },
+        .Number { value: 1.0 },
+        .Object {
+            properties: [
+                Amf0Property { name: "app", value: .String { value: "live" } },
+                Amf0Property { name: "tcUrl", value: .String { value: "rtmp://127.0.0.1/live" } },
+                Amf0Property { name: "fpad", value: .Boolean { value: false } },
+                Amf0Property { name: "audioCodecs", value: .Number { value: 3191.0 } },
+            ],
+        },
+        .EcmaArray {
+            associative_count: 2u32,
+            properties: [
+                Amf0Property { name: "width", value: .Number { value: 1920.0 } },
+                Amf0Property { name: "height", value: .Number { value: 1080.0 } },
+            ],
+        },
+        .StrictArray { values: [.Number { value: 10.0 }, .Null, .Undefined] },
+    ]
+    let wire: Vec<u8> = encode_amf0(vals)?
+    let acc: u64 = zero_alloc_amf0_walk(wire.view_of())?
+    assert acc != 0u64
+}

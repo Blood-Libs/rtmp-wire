@@ -1,0 +1,918 @@
+/// Complete Adobe AMF0 (Action Message Format 0) binary codec over `[u8]`:
+/// - All 18 AMF0 type markers (`0x00..=0x11`): `Number`, `Boolean`, `String`, `Object`,
+///   `MovieClip` (reserved), `Null`, `Undefined`, `Reference`, `EcmaArray`, `ObjectEnd`,
+///   `StrictArray`, `Date`, `LongString`, `Unsupported`, `RecordSet` (reserved),
+///   `XmlDocument`, `TypedObject`, and `AvmPlusObject` (`0x11 -> AMF3`).
+/// - Anti-DoS `MAX_AMF_DEPTH = 32` and `Limits` enforcement on both owned and zero-alloc paths.
+/// - Zero-allocation `@derive(Copy)` streaming cursor (`Amf0Cursor`, `Amf0ValueView`,
+///   `Amf0PropIter`, `Amf0ArrayIter`) proven under `@budget(max_heap_allocs: 0)`.
+/// - Canonical AMF0 encoder (`encode_amf0`, `encode_amf0_value`, `encode_amf0_into`).
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// All 18 AMF0 Type Markers (Adobe AMF0 Specification §2.1)
+// ---------------------------------------------------------------------------
+
+pub const AMF0_NUMBER: u8 = 0x00u8
+pub const AMF0_BOOLEAN: u8 = 0x01u8
+pub const AMF0_STRING: u8 = 0x02u8
+pub const AMF0_OBJECT: u8 = 0x03u8
+pub const AMF0_MOVIECLIP: u8 = 0x04u8
+pub const AMF0_NULL: u8 = 0x05u8
+pub const AMF0_UNDEFINED: u8 = 0x06u8
+pub const AMF0_REFERENCE: u8 = 0x07u8
+pub const AMF0_ECMA_ARRAY: u8 = 0x08u8
+pub const AMF0_OBJECT_END: u8 = 0x09u8
+pub const AMF0_STRICT_ARRAY: u8 = 0x0Au8
+pub const AMF0_DATE: u8 = 0x0Bu8
+pub const AMF0_LONG_STRING: u8 = 0x0Cu8
+pub const AMF0_UNSUPPORTED: u8 = 0x0Du8
+pub const AMF0_RECORDSET: u8 = 0x0Eu8
+pub const AMF0_XML_DOCUMENT: u8 = 0x0Fu8
+pub const AMF0_TYPED_OBJECT: u8 = 0x10u8
+pub const AMF0_AVMPLUS_OBJECT: u8 = 0x11u8
+
+// ---------------------------------------------------------------------------
+// Owned AMF0 Value AST
+// ---------------------------------------------------------------------------
+
+/// Named key-value entry in an AMF0 `Object`, `EcmaArray`, or `TypedObject`.
+pub struct Amf0Property {
+    pub name: str
+    pub value: Amf0Value
+}
+
+/// Complete Adobe AMF0 value covering all active wire markers (`0x00..=0x11`).
+pub enum Amf0Value {
+    Number { pub value: f64 }
+    Boolean { pub value: bool }
+    String { pub value: str }
+    Object { pub properties: Vec<Amf0Property> }
+    Null
+    Undefined
+    Reference { pub index: u16 }
+    EcmaArray { pub associative_count: u32, pub properties: Vec<Amf0Property> }
+    StrictArray { pub values: Vec<Amf0Value> }
+    Date { pub millis: f64, pub timezone: i16 }
+    LongString { pub value: str }
+    Unsupported
+    XmlDocument { pub value: str }
+    TypedObject { pub class_name: str, pub properties: Vec<Amf0Property> }
+    AvmPlus { pub value: Amf3Value }
+}
+
+/// Returns the `f64` payload if `v` is `Amf0Value.Number`.
+pub fn Amf0Value.as_number(v: Amf0Value) -> Option<f64> {
+    match v {
+        .Number { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns the `bool` payload if `v` is `Amf0Value.Boolean`.
+pub fn Amf0Value.as_bool(v: Amf0Value) -> Option<bool> {
+    match v {
+        .Boolean { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns a cloned `str` if `v` is `String`, `LongString`, or `XmlDocument`.
+pub fn Amf0Value.as_str(v: Amf0Value) -> Option<str> {
+    match v {
+        .String { value } => .Some(value.clone()),
+        .LongString { value } => .Some(value.clone()),
+        .XmlDocument { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Looks up a named property on `Object`, `EcmaArray`, or `TypedObject`.
+pub fn Amf0Value.get_property(v: Amf0Value, name: str) -> Option<Amf0Value> {
+    match v {
+        .Object { properties } => find_amf0_prop(properties, name),
+        .EcmaArray { properties, .. } => find_amf0_prop(properties, name),
+        .TypedObject { properties, .. } => find_amf0_prop(properties, name),
+        _ => .None,
+    }
+}
+
+priv fn find_amf0_prop(props: Vec<Amf0Property>, name: str) -> Option<Amf0Value> {
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props[i].name == name {
+            return .Some(props[i].value.clone_value())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn clone_amf0_props(ps: Vec<Amf0Property>) -> Vec<Amf0Property> {
+    let out: Vec<Amf0Property> = Vec.with_capacity(ps.len())
+    let i: u64 = 0u64
+    while i < ps.len() {
+        out.push(Amf0Property {
+            name: ps[i].name.clone(),
+            value: ps[i].value.clone_value(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_amf0_vec(vs: Vec<Amf0Value>) -> Vec<Amf0Value> {
+    let out: Vec<Amf0Value> = Vec.with_capacity(vs.len())
+    let i: u64 = 0u64
+    while i < vs.len() {
+        out.push(vs[i].clone_value())
+        i += 1u64
+    }
+    out
+}
+
+/// Deep clones an `Amf0Value`.
+pub fn Amf0Value.clone_value(v: Amf0Value) -> Amf0Value {
+    match v {
+        .Number { value } => .Number { value: value },
+        .Boolean { value } => .Boolean { value: value },
+        .String { value } => .String { value: value.clone() },
+        .Object { properties } => .Object { properties: clone_amf0_props(properties) },
+        .Null => .Null,
+        .Undefined => .Undefined,
+        .Reference { index } => .Reference { index: index },
+        .EcmaArray { associative_count, properties } => .EcmaArray {
+            associative_count: associative_count,
+            properties: clone_amf0_props(properties),
+        },
+        .StrictArray { values } => .StrictArray { values: clone_amf0_vec(values) },
+        .Date { millis, timezone } => .Date { millis: millis, timezone: timezone },
+        .LongString { value } => .LongString { value: value.clone() },
+        .Unsupported => .Unsupported,
+        .XmlDocument { value } => .XmlDocument { value: value.clone() },
+        .TypedObject { class_name, properties } => .TypedObject {
+            class_name: class_name.clone(),
+            properties: clone_amf0_props(properties),
+        },
+        .AvmPlus { value } => .AvmPlus { value: value.clone_value() },
+    }
+}
+
+/// Exact structural equality for `Amf0Value` (compares IEEE-754 floats bitwise).
+pub fn Amf0Value.eq_value(a: Amf0Value, b: Amf0Value) -> bool {
+    match a {
+        .Number { value: va } => match b {
+            .Number { value: vb } => std.f64.to_bits(va) == std.f64.to_bits(vb),
+            _ => false,
+        },
+        .Boolean { value: va } => match b {
+            .Boolean { value: vb } => va == vb,
+            _ => false,
+        },
+        .String { value: va } => match b {
+            .String { value: vb } => va == vb,
+            _ => false,
+        },
+        .Object { properties: pa } => match b {
+            .Object { properties: pb } => eq_amf0_props(pa, pb),
+            _ => false,
+        },
+        .Null => b is .Null,
+        .Undefined => b is .Undefined,
+        .Reference { index: ia } => match b {
+            .Reference { index: ib } => ia == ib,
+            _ => false,
+        },
+        .EcmaArray { associative_count: ca, properties: pa } => match b {
+            .EcmaArray { associative_count: cb, properties: pb } => ca == cb && eq_amf0_props(pa, pb),
+            _ => false,
+        },
+        .StrictArray { values: va } => match b {
+            .StrictArray { values: vb } => {
+                if va.len() != vb.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < va.len() {
+                    if !va[i].eq_value(vb[i]) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            }
+            _ => false,
+        },
+        .Date { millis: ma, timezone: ta } => match b {
+            .Date { millis: mb, timezone: tb } => std.f64.to_bits(ma) == std.f64.to_bits(mb) && ta == tb,
+            _ => false,
+        },
+        .LongString { value: va } => match b {
+            .LongString { value: vb } => va == vb,
+            _ => false,
+        },
+        .Unsupported => b is .Unsupported,
+        .XmlDocument { value: va } => match b {
+            .XmlDocument { value: vb } => va == vb,
+            _ => false,
+        },
+        .TypedObject { class_name: ca, properties: pa } => match b {
+            .TypedObject { class_name: cb, properties: pb } => ca == cb && eq_amf0_props(pa, pb),
+            _ => false,
+        },
+        .AvmPlus { value: va } => match b {
+            .AvmPlus { value: vb } => va.eq_value(vb),
+            _ => false,
+        },
+    }
+}
+
+priv fn eq_amf0_props(pa: Vec<Amf0Property>, pb: Vec<Amf0Property>) -> bool {
+    if pa.len() != pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pa.len() {
+        if pa[i].name != pb[i].name || !pa[i].value.eq_value(pb[i].value) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Owned AMF0 Decoder (All 18 Markers + MAX_AMF_DEPTH = 32)
+// ---------------------------------------------------------------------------
+
+priv fn decode_amf0_short_string(mut c: Cursor) -> str fails { RtmpError } {
+    let n: u16 = c.read_u16_be()?
+    let raw: [u8] = c.read_bytes(n.to_u64())?
+    bytes_to_str(raw)?
+}
+
+priv fn decode_amf0_long_string(mut c: Cursor, lim: Limits) -> str fails { RtmpError } {
+    let n: u32 = c.read_u32_be()?
+    if n > lim.max_amf_string_bytes {
+        fail .StringTooLong { length: n.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+    }
+    let raw: [u8] = c.read_bytes(n.to_u64())?
+    bytes_to_str(raw)?
+}
+
+priv fn decode_amf0_properties(
+    mut c: Cursor,
+    lim: Limits,
+    depth: u8,
+) -> Vec<Amf0Property> fails { RtmpError } {
+    if depth >= lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+    }
+    let props: Vec<Amf0Property> = Vec.new()
+    loop {
+        let key_len: u16 = c.read_u16_be()?
+        if key_len == 0u16 {
+            let end_marker: u8 = c.read_u8()?
+            if end_marker != AMF0_OBJECT_END {
+                fail .InvalidAmf0ObjectEnd { marker: end_marker }
+            }
+            break
+        }
+        if props.len() >= lim.max_amf_elements.to_u64() {
+            fail .TooManyElements { count: props.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+        }
+        let key_raw: [u8] = c.read_bytes(key_len.to_u64())?
+        let key: str = bytes_to_str(key_raw)?
+        let val: Amf0Value = decode_amf0_from_cursor(mut c, lim, depth + 1u8)?
+        props.push(Amf0Property { name: move key, value: move val })
+    }
+    props
+}
+
+/// Decodes a single AMF0 value from `c`, enforcing `lim` and nesting `depth`.
+pub fn decode_amf0_from_cursor(
+    mut c: Cursor,
+    lim: Limits,
+    depth: u8,
+) -> Amf0Value fails { RtmpError } {
+    if depth > lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth, limit: lim.max_amf_depth }
+    }
+    let marker: u8 = c.read_u8()?
+    match marker {
+        0x00u8 => .Number { value: c.read_f64_be()? },
+        0x01u8 => {
+            let b: u8 = c.read_u8()?
+            .Boolean { value: b != 0u8 }
+        }
+        0x02u8 => .String { value: decode_amf0_short_string(mut c)? },
+        0x03u8 => .Object { properties: decode_amf0_properties(mut c, lim, depth)? },
+        0x04u8 => fail .ReservedAmf0Marker { marker: AMF0_MOVIECLIP },
+        0x05u8 => .Null,
+        0x06u8 => .Undefined,
+        0x07u8 => .Reference { index: c.read_u16_be()? },
+        0x08u8 => {
+            let count: u32 = c.read_u32_be()?
+            let props: Vec<Amf0Property> = decode_amf0_properties(mut c, lim, depth)?
+            .EcmaArray { associative_count: count, properties: move props }
+        }
+        0x09u8 => fail .UnexpectedAmf0ObjectEnd,
+        0x0Au8 => {
+            if depth >= lim.max_amf_depth {
+                fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+            }
+            let count: u32 = c.read_u32_be()?
+            if count > lim.max_amf_elements {
+                fail .TooManyElements { count: count.to_u64(), limit: lim.max_amf_elements.to_u64() }
+            }
+            let vals: Vec<Amf0Value> = Vec.with_capacity(count.to_u64())
+            let i: u32 = 0u32
+            while i < count {
+                let v: Amf0Value = decode_amf0_from_cursor(mut c, lim, depth + 1u8)?
+                vals.push(move v)
+                i += 1u32
+            }
+            .StrictArray { values: move vals }
+        }
+        0x0Bu8 => {
+            let ms: f64 = c.read_f64_be()?
+            let tz: i16 = c.read_i16_be()?
+            .Date { millis: ms, timezone: tz }
+        }
+        0x0Cu8 => .LongString { value: decode_amf0_long_string(mut c, lim)? },
+        0x0Du8 => .Unsupported,
+        0x0Eu8 => fail .ReservedAmf0Marker { marker: AMF0_RECORDSET },
+        0x0Fu8 => .XmlDocument { value: decode_amf0_long_string(mut c, lim)? },
+        0x10u8 => {
+            let class_name: str = decode_amf0_short_string(mut c)?
+            let props: Vec<Amf0Property> = decode_amf0_properties(mut c, lim, depth)?
+            .TypedObject { class_name: move class_name, properties: move props }
+        }
+        0x11u8 => {
+            let ctx: Amf3Context = Amf3Context.new()
+            let v3: Amf3Value = decode_amf3_from_cursor(mut c, mut ctx, lim, depth)?
+            .AvmPlus { value: move v3 }
+        }
+        _ => fail .UnknownAmf0Marker { marker: marker },
+    }
+}
+
+/// Decodes a single AMF0 value from `data` with default `Limits`.
+pub fn decode_amf0_value(data: [u8]) -> Amf0Value fails { RtmpError } {
+    decode_amf0_value_with_limits(data, Limits.default())?
+}
+
+/// Decodes a single AMF0 value from `data` enforcing `lim`.
+pub fn decode_amf0_value_with_limits(data: [u8], lim: Limits) -> Amf0Value fails { RtmpError } {
+    let c: Cursor = Cursor.new(data)
+    decode_amf0_from_cursor(mut c, lim, 0u8)?
+}
+
+/// Decodes a sequence of consecutive AMF0 values until EOF (the format used by
+/// RTMP `Amf0Command` and `Amf0Data` payloads).
+pub fn decode_amf0_all(data: [u8]) -> Vec<Amf0Value> fails { RtmpError } {
+    decode_amf0_all_with_limits(data, Limits.default())?
+}
+
+/// Decodes all consecutive AMF0 values from `data` enforcing `lim`.
+pub fn decode_amf0_all_with_limits(data: [u8], lim: Limits) -> Vec<Amf0Value> fails { RtmpError } {
+    let c: Cursor = Cursor.new(data)
+    let out: Vec<Amf0Value> = Vec.new()
+    while !c.is_empty() {
+        if out.len() >= lim.max_amf_elements.to_u64() {
+            fail .TooManyElements { count: out.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+        }
+        let v: Amf0Value = decode_amf0_from_cursor(mut c, lim, 0u8)?
+        out.push(move v)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Canonical AMF0 Encoder (`encode_amf0`, `encode_amf0_value`, `encode_amf0_into`)
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn encode_amf0_props_into(
+    mut out: Vec<u8>,
+    props: Vec<Amf0Property>,
+    depth: u8,
+) fails { RtmpError } {
+    if depth >= MAX_AMF_DEPTH {
+        fail .NestingTooDeep { depth: depth + 1u8, limit: MAX_AMF_DEPTH }
+    }
+    let i: u64 = 0u64
+    while i < props.len() {
+        let nm: str = props[i].name
+        if nm.is_empty() || nm.len() > 65535u64 {
+            fail .InvalidEncoderInput
+        }
+        push_u16_be(mut out, nm.len().to_u16())
+        vec_push_str(mut out, nm)
+        encode_amf0_value_into(mut out, props[i].value, depth + 1u8)?
+        i += 1u64
+    }
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(AMF0_OBJECT_END)
+}
+
+/// Appends the canonical AMF0 wire representation of `val` into `out`.
+pub fn encode_amf0_value_into(
+    mut out: Vec<u8>,
+    val: Amf0Value,
+    depth: u8,
+) fails { RtmpError } {
+    if depth > MAX_AMF_DEPTH {
+        fail .NestingTooDeep { depth: depth, limit: MAX_AMF_DEPTH }
+    }
+    match val {
+        .Number { value } => {
+            out.push(AMF0_NUMBER)
+            push_f64_be(mut out, value)
+        }
+        .Boolean { value } => {
+            out.push(AMF0_BOOLEAN)
+            out.push(if value { 1u8 } else { 0u8 })
+        }
+        .String { value } => {
+            if value.len() <= 65535u64 {
+                out.push(AMF0_STRING)
+                push_u16_be(mut out, value.len().to_u16())
+                vec_push_str(mut out, value)
+            } else if value.len() <= std.u32.MAX.to_u64() {
+                out.push(AMF0_LONG_STRING)
+                push_u32_be(mut out, value.len().to_u32())
+                vec_push_str(mut out, value)
+            } else {
+                fail .InvalidEncoderInput
+            }
+        }
+        .Object { properties } => {
+            out.push(AMF0_OBJECT)
+            encode_amf0_props_into(mut out, properties, depth)?
+        }
+        .Null => {
+            out.push(AMF0_NULL)
+        }
+        .Undefined => {
+            out.push(AMF0_UNDEFINED)
+        }
+        .Reference { index } => {
+            out.push(AMF0_REFERENCE)
+            push_u16_be(mut out, index)
+        }
+        .EcmaArray { associative_count, properties } => {
+            out.push(AMF0_ECMA_ARRAY)
+            push_u32_be(mut out, associative_count)
+            encode_amf0_props_into(mut out, properties, depth)?
+        }
+        .StrictArray { values } => {
+            if depth >= MAX_AMF_DEPTH {
+                fail .NestingTooDeep { depth: depth + 1u8, limit: MAX_AMF_DEPTH }
+            }
+            if values.len() > std.u32.MAX.to_u64() {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF0_STRICT_ARRAY)
+            push_u32_be(mut out, values.len().to_u32())
+            let i: u64 = 0u64
+            while i < values.len() {
+                encode_amf0_value_into(mut out, values[i], depth + 1u8)?
+                i += 1u64
+            }
+        }
+        .Date { millis, timezone } => {
+            out.push(AMF0_DATE)
+            push_f64_be(mut out, millis)
+            push_u16_be(mut out, timezone.to_u16())
+        }
+        .LongString { value } => {
+            if value.len() > std.u32.MAX.to_u64() {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF0_LONG_STRING)
+            push_u32_be(mut out, value.len().to_u32())
+            vec_push_str(mut out, value)
+        }
+        .Unsupported => {
+            out.push(AMF0_UNSUPPORTED)
+        }
+        .XmlDocument { value } => {
+            if value.len() > std.u32.MAX.to_u64() {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF0_XML_DOCUMENT)
+            push_u32_be(mut out, value.len().to_u32())
+            vec_push_str(mut out, value)
+        }
+        .TypedObject { class_name, properties } => {
+            if class_name.len() > 65535u64 {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF0_TYPED_OBJECT)
+            push_u16_be(mut out, class_name.len().to_u16())
+            vec_push_str(mut out, class_name)
+            encode_amf0_props_into(mut out, properties, depth)?
+        }
+        .AvmPlus { value } => {
+            out.push(AMF0_AVMPLUS_OBJECT)
+            let ctx: Amf3EncodeContext = Amf3EncodeContext.new()
+            encode_amf3_into(mut out, mut ctx, value, depth)?
+        }
+    }
+}
+
+/// Canonical AMF0 encoder for a single `Amf0Value`.
+pub fn encode_amf0_value(val: Amf0Value) -> Vec<u8> fails { RtmpError } {
+    let out: Vec<u8> = Vec.new()
+    encode_amf0_value_into(mut out, val, 0u8)?
+    out
+}
+
+/// Canonical AMF0 encoder for a sequence of AMF0 values (e.g., RTMP command/data payloads).
+pub fn encode_amf0(values: Vec<Amf0Value>) -> Vec<u8> fails { RtmpError } {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < values.len() {
+        encode_amf0_value_into(mut out, values[i], 0u8)?
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation AMF0 Streaming Views (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a single AMF0 value inside `[u8]`.
+/// All string slices are UTF-8 validated in place; nested containers carry their
+/// raw validated interior slice for zero-alloc iteration via `Amf0PropIter` / `Amf0ArrayIter`.
+@derive(Copy)
+pub enum Amf0ValueView {
+    Number { pub value: f64, pub bits: u64 }
+    Boolean { pub value: bool }
+    String { pub bytes: [u8] }
+    Object { pub body: [u8] }
+    Null
+    Undefined
+    Reference { pub index: u16 }
+    EcmaArray { pub associative_count: u32, pub body: [u8] }
+    StrictArray { pub count: u32, pub body: [u8] }
+    Date { pub millis: f64, pub timezone: i16 }
+    LongString { pub bytes: [u8] }
+    Unsupported
+    XmlDocument { pub bytes: [u8] }
+    TypedObject { pub class_name: [u8], pub body: [u8] }
+}
+
+/// Zero-allocation `@derive(Copy)` AMF0 property entry `(name, value)`.
+@derive(Copy)
+pub struct Amf0PropView {
+    pub name: [u8]
+    pub value: Amf0ValueView
+}
+
+/// Zero-allocation `@derive(Copy)` streaming AMF0 value cursor over `[u8]`.
+@derive(Copy)
+pub struct Amf0Cursor {
+    pub cur: Cursor
+    pub lim: Limits
+}
+
+pub fn Amf0Cursor.new(data: [u8]) -> Amf0Cursor {
+    Amf0Cursor { cur: Cursor.new(data), lim: Limits.default() }
+}
+
+pub fn Amf0Cursor.with_limits(data: [u8], lim: Limits) -> Amf0Cursor {
+    Amf0Cursor { cur: Cursor.new(data), lim: lim }
+}
+
+@inline(always)
+pub fn Amf0Cursor.is_empty(ac: Amf0Cursor) -> bool {
+    ac.cur.is_empty()
+}
+
+/// Skips and validates one AMF0 value in-place with zero heap allocations.
+priv fn skip_amf0_value(mut c: Cursor, lim: Limits, depth: u8) fails { RtmpError } {
+    if depth > lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth, limit: lim.max_amf_depth }
+    }
+    let marker: u8 = c.read_u8()?
+    match marker {
+        0x00u8 => {
+            c.skip(8u64)?
+        }
+        0x01u8 => {
+            c.skip(1u64)?
+        }
+        0x02u8 => {
+            let n: u16 = c.read_u16_be()?
+            let raw: [u8] = c.read_bytes(n.to_u64())?
+            validate_utf8_bytes(raw)?
+        }
+        0x03u8 => {
+            skip_amf0_props(mut c, lim, depth)?
+        }
+        0x04u8 => fail .ReservedAmf0Marker { marker: AMF0_MOVIECLIP },
+        0x05u8 | 0x06u8 | 0x0Du8 => {}
+        0x07u8 => {
+            c.skip(2u64)?
+        }
+        0x08u8 => {
+            c.skip(4u64)?
+            skip_amf0_props(mut c, lim, depth)?
+        }
+        0x09u8 => fail .UnexpectedAmf0ObjectEnd,
+        0x0Au8 => {
+            if depth >= lim.max_amf_depth {
+                fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+            }
+            let count: u32 = c.read_u32_be()?
+            if count > lim.max_amf_elements {
+                fail .TooManyElements { count: count.to_u64(), limit: lim.max_amf_elements.to_u64() }
+            }
+            let i: u32 = 0u32
+            while i < count {
+                skip_amf0_value(mut c, lim, depth + 1u8)?
+                i += 1u32
+            }
+        }
+        0x0Bu8 => {
+            c.skip(10u64)?
+        }
+        0x0Cu8 | 0x0Fu8 => {
+            let n: u32 = c.read_u32_be()?
+            if n > lim.max_amf_string_bytes {
+                fail .StringTooLong { length: n.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+            }
+            let raw: [u8] = c.read_bytes(n.to_u64())?
+            validate_utf8_bytes(raw)?
+        }
+        0x0Eu8 => fail .ReservedAmf0Marker { marker: AMF0_RECORDSET },
+        0x10u8 => {
+            let cn: u16 = c.read_u16_be()?
+            let craw: [u8] = c.read_bytes(cn.to_u64())?
+            validate_utf8_bytes(craw)?
+            skip_amf0_props(mut c, lim, depth)?
+        }
+        _ => fail .UnknownAmf0Marker { marker: marker },
+    }
+}
+
+priv fn skip_amf0_props(mut c: Cursor, lim: Limits, depth: u8) fails { RtmpError } {
+    if depth >= lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+    }
+    let count: u64 = 0u64
+    loop {
+        let key_len: u16 = c.read_u16_be()?
+        if key_len == 0u16 {
+            let end_m: u8 = c.read_u8()?
+            if end_m != AMF0_OBJECT_END {
+                fail .InvalidAmf0ObjectEnd { marker: end_m }
+            }
+            break
+        }
+        count += 1u64
+        if count > lim.max_amf_elements.to_u64() {
+            fail .TooManyElements { count: count, limit: lim.max_amf_elements.to_u64() }
+        }
+        let key_raw: [u8] = c.read_bytes(key_len.to_u64())?
+        validate_utf8_bytes(key_raw)?
+        skip_amf0_value(mut c, lim, depth + 1u8)?
+    }
+}
+
+/// Reads the next `Amf0ValueView` at `data[pos..]` with zero heap allocations,
+/// returning views borrowed directly from `data` and advancing `pos`.
+pub fn parse_amf0_view_at(
+    data: [u8],
+    mut pos: u64,
+    lim: Limits,
+    depth: u8,
+) -> Amf0ValueView fails { RtmpError } {
+    if depth > lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth, limit: lim.max_amf_depth }
+    }
+    let c: Cursor = Cursor { data: data, pos: pos }
+    let marker: u8 = c.read_u8()?
+    match marker {
+        0x00u8 => {
+            let bits: u64 = c.read_u64_be()?
+            pos = c.pos
+            .Number { value: std.f64.from_bits(bits), bits: bits }
+        }
+        0x01u8 => {
+            let b: u8 = c.read_u8()?
+            pos = c.pos
+            .Boolean { value: b != 0u8 }
+        }
+        0x02u8 => {
+            let n: u16 = c.read_u16_be()?
+            let s_start: u64 = c.pos
+            c.skip(n.to_u64())?
+            let s_end: u64 = c.pos
+            validate_utf8_bytes(data[s_start..s_end])?
+            pos = s_end
+            .String { bytes: data[s_start..s_end] }
+        }
+        0x03u8 => {
+            let b_start: u64 = c.pos
+            skip_amf0_props(mut c, lim, depth)?
+            let b_end: u64 = c.pos
+            pos = b_end
+            .Object { body: data[b_start..b_end] }
+        }
+        0x04u8 => fail .ReservedAmf0Marker { marker: AMF0_MOVIECLIP },
+        0x05u8 => {
+            pos = c.pos
+            .Null
+        }
+        0x06u8 => {
+            pos = c.pos
+            .Undefined
+        }
+        0x07u8 => {
+            let idx: u16 = c.read_u16_be()?
+            pos = c.pos
+            .Reference { index: idx }
+        }
+        0x08u8 => {
+            let cnt: u32 = c.read_u32_be()?
+            let b_start: u64 = c.pos
+            skip_amf0_props(mut c, lim, depth)?
+            let b_end: u64 = c.pos
+            pos = b_end
+            .EcmaArray { associative_count: cnt, body: data[b_start..b_end] }
+        }
+        0x09u8 => fail .UnexpectedAmf0ObjectEnd,
+        0x0Au8 => {
+            if depth >= lim.max_amf_depth {
+                fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+            }
+            let cnt: u32 = c.read_u32_be()?
+            if cnt > lim.max_amf_elements {
+                fail .TooManyElements { count: cnt.to_u64(), limit: lim.max_amf_elements.to_u64() }
+            }
+            let b_start: u64 = c.pos
+            let i: u32 = 0u32
+            while i < cnt {
+                skip_amf0_value(mut c, lim, depth + 1u8)?
+                i += 1u32
+            }
+            let b_end: u64 = c.pos
+            pos = b_end
+            .StrictArray { count: cnt, body: data[b_start..b_end] }
+        }
+        0x0Bu8 => {
+            let ms: f64 = c.read_f64_be()?
+            let tz: i16 = c.read_i16_be()?
+            pos = c.pos
+            .Date { millis: ms, timezone: tz }
+        }
+        0x0Cu8 => {
+            let n: u32 = c.read_u32_be()?
+            if n > lim.max_amf_string_bytes {
+                fail .StringTooLong { length: n.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+            }
+            let s_start: u64 = c.pos
+            c.skip(n.to_u64())?
+            let s_end: u64 = c.pos
+            validate_utf8_bytes(data[s_start..s_end])?
+            pos = s_end
+            .LongString { bytes: data[s_start..s_end] }
+        }
+        0x0Du8 => {
+            pos = c.pos
+            .Unsupported
+        }
+        0x0Eu8 => fail .ReservedAmf0Marker { marker: AMF0_RECORDSET },
+        0x0Fu8 => {
+            let n: u32 = c.read_u32_be()?
+            if n > lim.max_amf_string_bytes {
+                fail .StringTooLong { length: n.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+            }
+            let s_start: u64 = c.pos
+            c.skip(n.to_u64())?
+            let s_end: u64 = c.pos
+            validate_utf8_bytes(data[s_start..s_end])?
+            pos = s_end
+            .XmlDocument { bytes: data[s_start..s_end] }
+        }
+        0x10u8 => {
+            let cn: u16 = c.read_u16_be()?
+            let c_start: u64 = c.pos
+            c.skip(cn.to_u64())?
+            let c_end: u64 = c.pos
+            validate_utf8_bytes(data[c_start..c_end])?
+            let b_start: u64 = c.pos
+            skip_amf0_props(mut c, lim, depth)?
+            let b_end: u64 = c.pos
+            pos = b_end
+            .TypedObject {
+                class_name: data[c_start..c_end],
+                body: data[b_start..b_end],
+            }
+        }
+        _ => fail .UnknownAmf0Marker { marker: marker },
+    }
+}
+
+/// Reads the next `Amf0ValueView` from `c` with zero heap allocations.
+pub fn parse_amf0_view_from_cursor(
+    mut c: Cursor,
+    lim: Limits,
+    depth: u8,
+) -> Amf0ValueView fails { RtmpError } {
+    let p: u64 = c.pos
+    let v: Amf0ValueView = parse_amf0_view_at(c.data, mut p, lim, depth)?
+    c.pos = p
+    v
+}
+
+/// Yields the next zero-allocation `Amf0ValueView` or `.None` at EOF.
+pub fn Amf0Cursor.next(mut ac: Amf0Cursor) -> Option<Amf0ValueView> fails { RtmpError } {
+    if ac.cur.is_empty() {
+        return .None
+    }
+    let v: Amf0ValueView = parse_amf0_view_from_cursor(mut ac.cur, ac.lim, 0u8)?
+    .Some(v)
+}
+
+/// Zero-allocation iterator over properties of an AMF0 `Object`, `EcmaArray`, or `TypedObject`.
+@derive(Copy)
+pub struct Amf0PropIter {
+    pub cur: Cursor
+    pub lim: Limits
+    pub depth: u8
+    pub done: bool
+}
+
+pub fn Amf0PropIter.new(body: [u8], lim: Limits, depth: u8) -> Amf0PropIter {
+    Amf0PropIter {
+        cur: Cursor.new(body),
+        lim: lim,
+        depth: depth,
+        done: false,
+    }
+}
+
+pub fn Amf0PropIter.next(mut it: Amf0PropIter) -> Option<Amf0PropView> fails { RtmpError } {
+    if it.done || it.cur.is_empty() {
+        return .None
+    }
+    let key_len: u16 = it.cur.read_u16_be()?
+    if key_len == 0u16 {
+        let end_m: u8 = it.cur.read_u8()?
+        if end_m != AMF0_OBJECT_END {
+            fail .InvalidAmf0ObjectEnd { marker: end_m }
+        }
+        it.done = true
+        return .None
+    }
+    let k_start: u64 = it.cur.pos
+    it.cur.skip(key_len.to_u64())?
+    let k_end: u64 = it.cur.pos
+    let val: Amf0ValueView = parse_amf0_view_from_cursor(mut it.cur, it.lim, it.depth)?
+    let key: [u8] = it.cur.data[k_start..k_end]
+    .Some(Amf0PropView { name: key, value: val })
+}
+
+/// Zero-allocation iterator over elements of an AMF0 `StrictArray`.
+@derive(Copy)
+pub struct Amf0ArrayIter {
+    pub cur: Cursor
+    pub lim: Limits
+    pub depth: u8
+    pub remaining: u32
+}
+
+pub fn Amf0ArrayIter.new(body: [u8], count: u32, lim: Limits, depth: u8) -> Amf0ArrayIter {
+    Amf0ArrayIter {
+        cur: Cursor.new(body),
+        lim: lim,
+        depth: depth,
+        remaining: count,
+    }
+}
+
+pub fn Amf0ArrayIter.next(mut it: Amf0ArrayIter) -> Option<Amf0ValueView> fails { RtmpError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    it.remaining -= 1u32
+    let val: Amf0ValueView = parse_amf0_view_from_cursor(mut it.cur, it.lim, it.depth)?
+    .Some(val)
+}

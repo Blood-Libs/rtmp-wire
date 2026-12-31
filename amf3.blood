@@ -1,0 +1,870 @@
+/// Complete Adobe AMF3 (Action Message Format 3) binary codec over `[u8]`:
+/// - Exact U29 variable-length integer codec (`1..=4` bytes, signed 29-bit sign extension).
+/// - All core AMF3 types: `Undefined (0x00)`, `Null (0x01)`, `False (0x02)`, `True (0x03)`,
+///   `Integer (0x04)`, `Double (0x05)`, `String (0x06)`, `XmlDoc (0x07)`, `Date (0x08)`,
+///   `Array (0x09)` (associative + dense), `Object (0x0A)` (sealed + dynamic traits),
+///   `Xml (0x0B)`, `ByteArray (0x0C)`.
+/// - Full AMF3 String, Object, and Traits reference tables with `MAX_AMF_DEPTH = 32`
+///   and `Limits` anti-DoS enforcement, plus canonical AMF3 encoder (`encode_amf3_value`).
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// AMF3 Type Markers (Adobe AMF3 Specification §3)
+// ---------------------------------------------------------------------------
+
+pub const AMF3_UNDEFINED: u8 = 0x00u8
+pub const AMF3_NULL: u8 = 0x01u8
+pub const AMF3_FALSE: u8 = 0x02u8
+pub const AMF3_TRUE: u8 = 0x03u8
+pub const AMF3_INTEGER: u8 = 0x04u8
+pub const AMF3_DOUBLE: u8 = 0x05u8
+pub const AMF3_STRING: u8 = 0x06u8
+pub const AMF3_XML_DOC: u8 = 0x07u8
+pub const AMF3_DATE: u8 = 0x08u8
+pub const AMF3_ARRAY: u8 = 0x09u8
+pub const AMF3_OBJECT: u8 = 0x0Au8
+pub const AMF3_XML: u8 = 0x0Bu8
+pub const AMF3_BYTE_ARRAY: u8 = 0x0Cu8
+pub const AMF3_VECTOR_INT: u8 = 0x0Du8
+pub const AMF3_VECTOR_UINT: u8 = 0x0Eu8
+pub const AMF3_VECTOR_DOUBLE: u8 = 0x0Fu8
+pub const AMF3_VECTOR_OBJECT: u8 = 0x10u8
+pub const AMF3_DICTIONARY: u8 = 0x11u8
+
+/// Minimum signed 29-bit AMF3 integer (`-2^28 = -268,435,456`).
+pub const AMF3_INT_MIN: i32 = -268_435_456i32
+/// Maximum signed 29-bit AMF3 integer (`2^28 - 1 = 268,435,455`).
+pub const AMF3_INT_MAX: i32 = 268_435_455i32
+/// Maximum unsigned 29-bit AMF3 U29 integer (`2^29 - 1 = 536,870,911`).
+pub const AMF3_U29_MAX: u32 = 0x1FFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// U29 Variable-Length Integer Codec (AMF3 §1.3.1)
+// ---------------------------------------------------------------------------
+
+/// Decodes a 1..=4 byte big-endian AMF3 U29 variable-length integer (`0..=0x1FFF_FFFF`).
+/// The 4th byte uses all 8 bits as payload (no continuation bit).
+pub fn decode_u29(mut c: Cursor) -> u32 fails { RtmpError } {
+    let b0: u8 = c.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u32()
+    }
+    let b1: u8 = c.read_u8()?
+    if (b1 & 0x80u8) == 0u8 {
+        return ((b0 & 0x7Fu8).to_u32() << 7u32) | b1.to_u32()
+    }
+    let b2: u8 = c.read_u8()?
+    if (b2 & 0x80u8) == 0u8 {
+        return ((b0 & 0x7Fu8).to_u32() << 14u32)
+            | ((b1 & 0x7Fu8).to_u32() << 7u32)
+            | b2.to_u32()
+    }
+    let b3: u8 = c.read_u8()?
+    ((b0 & 0x7Fu8).to_u32() << 22u32)
+        | ((b1 & 0x7Fu8).to_u32() << 15u32)
+        | ((b2 & 0x7Fu8).to_u32() << 8u32)
+        | b3.to_u32()
+}
+
+/// Encodes a 29-bit unsigned integer (`0..=0x1FFF_FFFF`) into `out`.
+pub fn encode_u29_into(mut out: Vec<u8>, value: u32) fails { RtmpError } {
+    if value > AMF3_U29_MAX {
+        fail .InvalidAmf3U29
+    }
+    if value < 0x80u32 {
+        out.push(value.to_u8())
+    } else if value < 0x4000u32 {
+        out.push((((value >> 7u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((value & 0x7Fu32).to_u8())
+    } else if value < 0x0020_0000u32 {
+        out.push((((value >> 14u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((((value >> 7u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((value & 0x7Fu32).to_u8())
+    } else {
+        out.push((((value >> 22u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((((value >> 15u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((((value >> 8u32) & 0x7Fu32) | 0x80u32).to_u8())
+        out.push((value & 0xFFu32).to_u8())
+    }
+}
+
+/// Encodes a 29-bit unsigned integer into a caller slice, returning bytes written (`1..=4`).
+pub fn encode_u29_slice(mut dst: [u8], at: u64, value: u32) -> u64 fails { RtmpError } {
+    if value > AMF3_U29_MAX {
+        fail .InvalidAmf3U29
+    }
+    let avail: u64 = if at <= dst.len() { dst.len() - at } else { 0u64 }
+    if value < 0x80u32 {
+        if avail < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: avail }
+        }
+        dst[at] = value.to_u8()
+        1u64
+    } else if value < 0x4000u32 {
+        if avail < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: avail }
+        }
+        dst[at] = (((value >> 7u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 1u64] = (value & 0x7Fu32).to_u8()
+        2u64
+    } else if value < 0x0020_0000u32 {
+        if avail < 3u64 {
+            fail .BufferTooSmall { needed: 3u64, available: avail }
+        }
+        dst[at] = (((value >> 14u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 1u64] = (((value >> 7u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 2u64] = (value & 0x7Fu32).to_u8()
+        3u64
+    } else {
+        if avail < 4u64 {
+            fail .BufferTooSmall { needed: 4u64, available: avail }
+        }
+        dst[at] = (((value >> 22u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 1u64] = (((value >> 15u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 2u64] = (((value >> 8u32) & 0x7Fu32) | 0x80u32).to_u8()
+        dst[at + 3u64] = (value & 0xFFu32).to_u8()
+        4u64
+    }
+}
+
+/// Sign-extends a 29-bit unsigned AMF3 integer into a signed 32-bit `i32`.
+@inline(always)
+pub fn u29_to_i32(u: u32) -> i32 {
+    let masked: u32 = u & AMF3_U29_MAX
+    if (masked & 0x1000_0000u32) != 0u32 {
+        (masked | 0xE000_0000u32).to_i32()
+    } else {
+        masked.to_i32()
+    }
+}
+
+/// Converts a signed 29-bit `i32` (`-2^28..=2^28 - 1`) to its 29-bit U29 bit pattern.
+pub fn i32_to_u29(v: i32) -> u32 fails { RtmpError } {
+    if v < AMF3_INT_MIN || v > AMF3_INT_MAX {
+        fail .InvalidAmf3U29
+    }
+    v.to_u32() & AMF3_U29_MAX
+}
+
+// ---------------------------------------------------------------------------
+// AMF3 Value AST & Traits
+// ---------------------------------------------------------------------------
+
+/// Named key-value entry used in AMF3 associative arrays and objects.
+pub struct Amf3Property {
+    pub name: str
+    pub value: Amf3Value
+}
+
+/// Class traits stored in the AMF3 traits reference table.
+pub struct Amf3Traits {
+    pub class_name: str
+    pub is_dynamic: bool
+    pub is_externalizable: bool
+    pub sealed_names: Vec<str>
+}
+
+/// Owned AMF3 value supporting all core AMF3 wire types.
+pub enum Amf3Value {
+    Undefined
+    Null
+    Boolean { pub value: bool }
+    Integer { pub value: i32 }
+    Double { pub value: f64 }
+    String { pub value: str }
+    XmlDoc { pub value: str }
+    Date { pub millis: f64 }
+    Array { pub associative: Vec<Amf3Property>, pub dense: Vec<Amf3Value> }
+    Object {
+        pub class_name: str
+        pub is_dynamic: bool
+        pub sealed: Vec<Amf3Property>
+        pub dynamic: Vec<Amf3Property>
+    }
+    Xml { pub value: str }
+    ByteArray { pub data: Vec<u8> }
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_u8_vec(xs: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Amf3Traits.clone_traits(t: Amf3Traits) -> Amf3Traits {
+    Amf3Traits {
+        class_name: t.class_name.clone(),
+        is_dynamic: t.is_dynamic,
+        is_externalizable: t.is_externalizable,
+        sealed_names: clone_str_vec(t.sealed_names),
+    }
+}
+
+priv fn clone_amf3_props(ps: Vec<Amf3Property>) -> Vec<Amf3Property> {
+    let out: Vec<Amf3Property> = Vec.with_capacity(ps.len())
+    let i: u64 = 0u64
+    while i < ps.len() {
+        out.push(Amf3Property {
+            name: ps[i].name.clone(),
+            value: ps[i].value.clone_value(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_amf3_vec(vs: Vec<Amf3Value>) -> Vec<Amf3Value> {
+    let out: Vec<Amf3Value> = Vec.with_capacity(vs.len())
+    let i: u64 = 0u64
+    while i < vs.len() {
+        out.push(vs[i].clone_value())
+        i += 1u64
+    }
+    out
+}
+
+/// Deep clones an `Amf3Value` (used when resolving AMF3 object reference table entries).
+pub fn Amf3Value.clone_value(v: Amf3Value) -> Amf3Value {
+    match v {
+        .Undefined => .Undefined,
+        .Null => .Null,
+        .Boolean { value } => .Boolean { value: value },
+        .Integer { value } => .Integer { value: value },
+        .Double { value } => .Double { value: value },
+        .String { value } => .String { value: value.clone() },
+        .XmlDoc { value } => .XmlDoc { value: value.clone() },
+        .Date { millis } => .Date { millis: millis },
+        .Array { associative, dense } => .Array {
+            associative: clone_amf3_props(associative),
+            dense: clone_amf3_vec(dense),
+        },
+        .Object { class_name, is_dynamic, sealed, dynamic } => .Object {
+            class_name: class_name.clone(),
+            is_dynamic: is_dynamic,
+            sealed: clone_amf3_props(sealed),
+            dynamic: clone_amf3_props(dynamic),
+        },
+        .Xml { value } => .Xml { value: value.clone() },
+        .ByteArray { data } => .ByteArray { data: clone_u8_vec(data) },
+    }
+}
+
+/// Exact structural equality for `Amf3Value` (compares doubles via IEEE-754 bit pattern).
+pub fn Amf3Value.eq_value(a: Amf3Value, b: Amf3Value) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Boolean { value: va } => match b {
+            .Boolean { value: vb } => va == vb,
+            _ => false,
+        },
+        .Integer { value: va } => match b {
+            .Integer { value: vb } => va == vb,
+            _ => false,
+        },
+        .Double { value: va } => match b {
+            .Double { value: vb } => std.f64.to_bits(va) == std.f64.to_bits(vb),
+            _ => false,
+        },
+        .String { value: va } => match b {
+            .String { value: vb } => va == vb,
+            _ => false,
+        },
+        .XmlDoc { value: va } => match b {
+            .XmlDoc { value: vb } => va == vb,
+            _ => false,
+        },
+        .Date { millis: ma } => match b {
+            .Date { millis: mb } => std.f64.to_bits(ma) == std.f64.to_bits(mb),
+            _ => false,
+        },
+        .Array { associative: aa, dense: da } => match b {
+            .Array { associative: ab, dense: db } => {
+                if aa.len() != ab.len() || da.len() != db.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < aa.len() {
+                    if aa[i].name != ab[i].name || !aa[i].value.eq_value(ab[i].value) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                let j: u64 = 0u64
+                while j < da.len() {
+                    if !da[j].eq_value(db[j]) {
+                        return false
+                    }
+                    j += 1u64
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { class_name: ca, is_dynamic: da, sealed: sa, dynamic: dya } => match b {
+            .Object { class_name: cb, is_dynamic: db, sealed: sb, dynamic: dyb } => {
+                if ca != cb || da != db || sa.len() != sb.len() || dya.len() != dyb.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < sa.len() {
+                    if sa[i].name != sb[i].name || !sa[i].value.eq_value(sb[i].value) {
+                        return false
+                    }
+                    i += 1u64
+                }
+                let j: u64 = 0u64
+                while j < dya.len() {
+                    if dya[j].name != dyb[j].name || !dya[j].value.eq_value(dyb[j].value) {
+                        return false
+                    }
+                    j += 1u64
+                }
+                true
+            }
+            _ => false,
+        },
+        .Xml { value: va } => match b {
+            .Xml { value: vb } => va == vb,
+            _ => false,
+        },
+        .ByteArray { data: da } => match b {
+            .ByteArray { data: db } => slice_eq(da.view_of(), db.view_of()),
+            _ => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AMF3 Decoding Context (String, Object & Traits Reference Tables)
+// ---------------------------------------------------------------------------
+
+/// Stateful AMF3 reference-table context scoped to a single AMF3 message/payload.
+pub struct Amf3Context {
+    pub strings: Vec<str>
+    pub objects: Vec<Amf3Value>
+    pub traits: Vec<Amf3Traits>
+}
+
+pub fn Amf3Context.new() -> Amf3Context {
+    Amf3Context {
+        strings: Vec.new(),
+        objects: Vec.new(),
+        traits: Vec.new(),
+    }
+}
+
+pub fn Amf3Context.clear(mut ctx: Amf3Context) {
+    ctx.strings.clear()
+    ctx.objects.clear()
+    ctx.traits.clear()
+}
+
+priv fn decode_amf3_utf8_vr(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+) -> str fails { RtmpError } {
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.strings.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.strings[idx.to_u64()].clone()
+    }
+    let byte_len: u32 = header >> 1u32
+    if byte_len == 0u32 {
+        // Per AMF3 §1.3.2, the empty string is NEVER added to the string reference table.
+        return ""
+    }
+    if byte_len > lim.max_amf_string_bytes {
+        fail .StringTooLong { length: byte_len.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+    }
+    let raw: [u8] = c.read_bytes(byte_len.to_u64())?
+    let s: str = bytes_to_str(raw)?
+    if ctx.strings.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.strings.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    ctx.strings.push(s.clone())
+    s
+}
+
+/// Decodes a single AMF3 value from `c` using reference tables in `ctx` and depth guard `depth`.
+pub fn decode_amf3_from_cursor(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+    depth: u8,
+) -> Amf3Value fails { RtmpError } {
+    if depth > lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth, limit: lim.max_amf_depth }
+    }
+    let marker: u8 = c.read_u8()?
+    match marker {
+        0x00u8 => .Undefined,
+        0x01u8 => .Null,
+        0x02u8 => .Boolean { value: false },
+        0x03u8 => .Boolean { value: true },
+        0x04u8 => {
+            let u: u32 = decode_u29(mut c)?
+            .Integer { value: u29_to_i32(u) }
+        }
+        0x05u8 => .Double { value: c.read_f64_be()? },
+        0x06u8 => {
+            let s: str = decode_amf3_utf8_vr(mut c, mut ctx, lim)?
+            .String { value: move s }
+        }
+        0x07u8 => decode_amf3_xml_kind(mut c, mut ctx, lim, true)?,
+        0x08u8 => decode_amf3_date(mut c, mut ctx, lim)?,
+        0x09u8 => decode_amf3_array(mut c, mut ctx, lim, depth)?,
+        0x0Au8 => decode_amf3_object(mut c, mut ctx, lim, depth)?,
+        0x0Bu8 => decode_amf3_xml_kind(mut c, mut ctx, lim, false)?,
+        0x0Cu8 => decode_amf3_byte_array(mut c, mut ctx, lim)?,
+        _ => fail .UnknownAmf3Marker { marker: marker },
+    }
+}
+
+priv fn decode_amf3_xml_kind(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+    is_xml_doc: bool,
+) -> Amf3Value fails { RtmpError } {
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.objects.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.objects[idx.to_u64()].clone_value()
+    }
+    let byte_len: u32 = header >> 1u32
+    if byte_len > lim.max_amf_string_bytes {
+        fail .StringTooLong { length: byte_len.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+    }
+    let raw: [u8] = c.read_bytes(byte_len.to_u64())?
+    let s: str = bytes_to_str(raw)?
+    let val: Amf3Value = if is_xml_doc {
+        .XmlDoc { value: move s }
+    } else {
+        .Xml { value: move s }
+    }
+    if ctx.objects.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.objects.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    ctx.objects.push(val.clone_value())
+    val
+}
+
+priv fn decode_amf3_date(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+) -> Amf3Value fails { RtmpError } {
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.objects.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.objects[idx.to_u64()].clone_value()
+    }
+    let millis: f64 = c.read_f64_be()?
+    let val: Amf3Value = .Date { millis: millis }
+    if ctx.objects.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.objects.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    ctx.objects.push(val.clone_value())
+    val
+}
+
+priv fn decode_amf3_array(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+    depth: u8,
+) -> Amf3Value fails { RtmpError } {
+    if depth >= lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+    }
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.objects.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.objects[idx.to_u64()].clone_value()
+    }
+    let dense_len: u32 = header >> 1u32
+    if dense_len > lim.max_amf_elements {
+        fail .TooManyElements { count: dense_len.to_u64(), limit: lim.max_amf_elements.to_u64() }
+    }
+    if ctx.objects.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.objects.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    // Reserve slot before decoding children to maintain exact AMF3 object table indices.
+    let slot: u64 = ctx.objects.len()
+    ctx.objects.push(.Null)
+
+    let assoc: Vec<Amf3Property> = Vec.new()
+    loop {
+        let key: str = decode_amf3_utf8_vr(mut c, mut ctx, lim)?
+        if key.is_empty() {
+            break
+        }
+        if assoc.len() >= lim.max_amf_elements.to_u64() {
+            fail .TooManyElements { count: assoc.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+        }
+        let val: Amf3Value = decode_amf3_from_cursor(mut c, mut ctx, lim, depth + 1u8)?
+        assoc.push(Amf3Property { name: move key, value: move val })
+    }
+
+    let dense: Vec<Amf3Value> = Vec.with_capacity(dense_len.to_u64())
+    let i: u32 = 0u32
+    while i < dense_len {
+        let elem: Amf3Value = decode_amf3_from_cursor(mut c, mut ctx, lim, depth + 1u8)?
+        dense.push(move elem)
+        i += 1u32
+    }
+
+    let result: Amf3Value = .Array { associative: move assoc, dense: move dense }
+    let _ = ctx.objects.replace(slot, result.clone_value()) ?? .Null
+    result
+}
+
+priv fn decode_amf3_object(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+    depth: u8,
+) -> Amf3Value fails { RtmpError } {
+    if depth >= lim.max_amf_depth {
+        fail .NestingTooDeep { depth: depth + 1u8, limit: lim.max_amf_depth }
+    }
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.objects.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.objects[idx.to_u64()].clone_value()
+    }
+    if ctx.objects.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.objects.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    // Reserve object slot before decoding traits/members.
+    let slot: u64 = ctx.objects.len()
+    ctx.objects.push(.Null)
+
+    let traits: Amf3Traits = if (header & 2u32) == 0u32 {
+        let tidx: u32 = header >> 2u32
+        if tidx.to_u64() >= ctx.traits.len() {
+            fail .InvalidAmf3Reference { index: tidx }
+        }
+        ctx.traits[tidx.to_u64()].clone_traits()
+    } else {
+        let is_ext: bool = (header & 4u32) != 0u32
+        let is_dyn: bool = (header & 8u32) != 0u32
+        let sealed_count: u32 = header >> 4u32
+        if sealed_count > lim.max_amf_elements {
+            fail .TooManyElements { count: sealed_count.to_u64(), limit: lim.max_amf_elements.to_u64() }
+        }
+        let class_name: str = decode_amf3_utf8_vr(mut c, mut ctx, lim)?
+        let names: Vec<str> = Vec.with_capacity(sealed_count.to_u64())
+        let i: u32 = 0u32
+        while i < sealed_count {
+            let nm: str = decode_amf3_utf8_vr(mut c, mut ctx, lim)?
+            names.push(move nm)
+            i += 1u32
+        }
+        let t: Amf3Traits = Amf3Traits {
+            class_name: move class_name,
+            is_dynamic: is_dyn,
+            is_externalizable: is_ext,
+            sealed_names: move names,
+        }
+        if ctx.traits.len() >= lim.max_amf_elements.to_u64() {
+            fail .TooManyElements { count: ctx.traits.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+        }
+        ctx.traits.push(t.clone_traits())
+        t
+    }
+
+    if traits.is_externalizable {
+        fail .ExternalizableAmf3Unsupported
+    }
+
+    let sealed: Vec<Amf3Property> = Vec.with_capacity(traits.sealed_names.len())
+    let si: u64 = 0u64
+    while si < traits.sealed_names.len() {
+        let sv: Amf3Value = decode_amf3_from_cursor(mut c, mut ctx, lim, depth + 1u8)?
+        sealed.push(Amf3Property {
+            name: traits.sealed_names[si].clone(),
+            value: move sv,
+        })
+        si += 1u64
+    }
+
+    let dynamic: Vec<Amf3Property> = Vec.new()
+    if traits.is_dynamic {
+        loop {
+            let key: str = decode_amf3_utf8_vr(mut c, mut ctx, lim)?
+            if key.is_empty() {
+                break
+            }
+            if dynamic.len() >= lim.max_amf_elements.to_u64() {
+                fail .TooManyElements { count: dynamic.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+            }
+            let dv: Amf3Value = decode_amf3_from_cursor(mut c, mut ctx, lim, depth + 1u8)?
+            dynamic.push(Amf3Property { name: move key, value: move dv })
+        }
+    }
+
+    let result: Amf3Value = .Object {
+        class_name: traits.class_name,
+        is_dynamic: traits.is_dynamic,
+        sealed: move sealed,
+        dynamic: move dynamic,
+    }
+    let _ = ctx.objects.replace(slot, result.clone_value()) ?? .Null
+    result
+}
+
+priv fn decode_amf3_byte_array(
+    mut c: Cursor,
+    mut ctx: Amf3Context,
+    lim: Limits,
+) -> Amf3Value fails { RtmpError } {
+    let header: u32 = decode_u29(mut c)?
+    if (header & 1u32) == 0u32 {
+        let idx: u32 = header >> 1u32
+        if idx.to_u64() >= ctx.objects.len() {
+            fail .InvalidAmf3Reference { index: idx }
+        }
+        return ctx.objects[idx.to_u64()].clone_value()
+    }
+    let byte_len: u32 = header >> 1u32
+    if byte_len > lim.max_amf_string_bytes {
+        fail .StringTooLong { length: byte_len.to_u64(), limit: lim.max_amf_string_bytes.to_u64() }
+    }
+    let raw: [u8] = c.read_bytes(byte_len.to_u64())?
+    let buf: Vec<u8> = Vec.with_capacity(byte_len.to_u64())
+    vec_push_slice(mut buf, raw)
+    let val: Amf3Value = .ByteArray { data: move buf }
+    if ctx.objects.len() >= lim.max_amf_elements.to_u64() {
+        fail .TooManyElements { count: ctx.objects.len() + 1u64, limit: lim.max_amf_elements.to_u64() }
+    }
+    ctx.objects.push(val.clone_value())
+    val
+}
+
+/// Decodes a single AMF3 value from `data` with default `Limits`.
+pub fn decode_amf3_value(data: [u8]) -> Amf3Value fails { RtmpError } {
+    decode_amf3_value_with_limits(data, Limits.default())?
+}
+
+/// Decodes a single AMF3 value from `data` enforcing `lim`.
+pub fn decode_amf3_value_with_limits(data: [u8], lim: Limits) -> Amf3Value fails { RtmpError } {
+    let c: Cursor = Cursor.new(data)
+    let ctx: Amf3Context = Amf3Context.new()
+    decode_amf3_from_cursor(mut c, mut ctx, lim, 0u8)?
+}
+
+// ---------------------------------------------------------------------------
+// Canonical AMF3 Encoder (with String Reference Deduplication)
+// ---------------------------------------------------------------------------
+
+/// Encoder string-table state for canonical AMF3 encoding.
+pub struct Amf3EncodeContext {
+    pub strings: Vec<str>
+}
+
+pub fn Amf3EncodeContext.new() -> Amf3EncodeContext {
+    Amf3EncodeContext { strings: Vec.new() }
+}
+
+priv fn find_string_ref(table: Vec<str>, s: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < table.len() {
+        if table[i] == s {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn encode_amf3_utf8_vr(mut out: Vec<u8>, mut ctx: Amf3EncodeContext, s: str) fails { RtmpError } {
+    if s.is_empty() {
+        out.push(0x01u8)
+        return
+    }
+    if find_string_ref(ctx.strings, s) is .Some(idx) {
+        if idx > (AMF3_U29_MAX >> 1u32) {
+            fail .InvalidAmf3U29
+        }
+        encode_u29_into(mut out, idx << 1u32)?
+        return
+    }
+    if s.len() > (AMF3_U29_MAX >> 1u32).to_u64() {
+        fail .InvalidEncoderInput
+    }
+    let hdr: u32 = (s.len().to_u32() << 1u32) | 1u32
+    encode_u29_into(mut out, hdr)?
+    vec_push_str(mut out, s)
+    ctx.strings.push(s.clone())
+}
+
+priv fn push_f64_be(mut out: Vec<u8>, v: f64) {
+    let bits: u64 = std.f64.to_bits(v)
+    out.push(((bits >> 56u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 48u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 40u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 32u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 24u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 16u64) & 0xFFu64).to_u8())
+    out.push(((bits >> 8u64) & 0xFFu64).to_u8())
+    out.push((bits & 0xFFu64).to_u8())
+}
+
+/// Encodes an `Amf3Value` into `out` using `ctx` string deduplication and depth cap `MAX_AMF_DEPTH`.
+pub fn encode_amf3_into(
+    mut out: Vec<u8>,
+    mut ctx: Amf3EncodeContext,
+    val: Amf3Value,
+    depth: u8,
+) fails { RtmpError } {
+    if depth > MAX_AMF_DEPTH {
+        fail .NestingTooDeep { depth: depth, limit: MAX_AMF_DEPTH }
+    }
+    match val {
+        .Undefined => {
+            out.push(AMF3_UNDEFINED)
+        }
+        .Null => {
+            out.push(AMF3_NULL)
+        }
+        .Boolean { value } => {
+            if value { out.push(AMF3_TRUE) } else { out.push(AMF3_FALSE) }
+        }
+        .Integer { value } => {
+            out.push(AMF3_INTEGER)
+            let u: u32 = i32_to_u29(value)?
+            encode_u29_into(mut out, u)?
+        }
+        .Double { value } => {
+            out.push(AMF3_DOUBLE)
+            push_f64_be(mut out, value)
+        }
+        .String { value } => {
+            out.push(AMF3_STRING)
+            encode_amf3_utf8_vr(mut out, mut ctx, value)?
+        }
+        .XmlDoc { value } => {
+            out.push(AMF3_XML_DOC)
+            if value.len() > (AMF3_U29_MAX >> 1u32).to_u64() {
+                fail .InvalidEncoderInput
+            }
+            encode_u29_into(mut out, (value.len().to_u32() << 1u32) | 1u32)?
+            vec_push_str(mut out, value)
+        }
+        .Date { millis } => {
+            out.push(AMF3_DATE)
+            out.push(0x01u8)
+            push_f64_be(mut out, millis)
+        }
+        .Array { associative, dense } => {
+            if dense.len() > (AMF3_U29_MAX >> 1u32).to_u64() {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF3_ARRAY)
+            encode_u29_into(mut out, (dense.len().to_u32() << 1u32) | 1u32)?
+            let i: u64 = 0u64
+            while i < associative.len() {
+                if associative[i].name.is_empty() {
+                    fail .InvalidEncoderInput
+                }
+                encode_amf3_utf8_vr(mut out, mut ctx, associative[i].name)?
+                encode_amf3_into(mut out, mut ctx, associative[i].value, depth + 1u8)?
+                i += 1u64
+            }
+            out.push(0x01u8)
+            let j: u64 = 0u64
+            while j < dense.len() {
+                encode_amf3_into(mut out, mut ctx, dense[j], depth + 1u8)?
+                j += 1u64
+            }
+        }
+        .Object { class_name, is_dynamic, sealed, dynamic } => {
+            if sealed.len() > (AMF3_U29_MAX >> 4u32).to_u64() {
+                fail .InvalidEncoderInput
+            }
+            let dyn_bit: u32 = if is_dynamic || !dynamic.is_empty() { 8u32 } else { 0u32 }
+            let hdr: u32 = 3u32 | dyn_bit | (sealed.len().to_u32() << 4u32)
+            out.push(AMF3_OBJECT)
+            encode_u29_into(mut out, hdr)?
+            encode_amf3_utf8_vr(mut out, mut ctx, class_name)?
+            let i: u64 = 0u64
+            while i < sealed.len() {
+                encode_amf3_utf8_vr(mut out, mut ctx, sealed[i].name)?
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < sealed.len() {
+                encode_amf3_into(mut out, mut ctx, sealed[j].value, depth + 1u8)?
+                j += 1u64
+            }
+            if dyn_bit != 0u32 {
+                let k: u64 = 0u64
+                while k < dynamic.len() {
+                    if dynamic[k].name.is_empty() {
+                        fail .InvalidEncoderInput
+                    }
+                    encode_amf3_utf8_vr(mut out, mut ctx, dynamic[k].name)?
+                    encode_amf3_into(mut out, mut ctx, dynamic[k].value, depth + 1u8)?
+                    k += 1u64
+                }
+                out.push(0x01u8)
+            }
+        }
+        .Xml { value } => {
+            out.push(AMF3_XML)
+            if value.len() > (AMF3_U29_MAX >> 1u32).to_u64() {
+                fail .InvalidEncoderInput
+            }
+            encode_u29_into(mut out, (value.len().to_u32() << 1u32) | 1u32)?
+            vec_push_str(mut out, value)
+        }
+        .ByteArray { data } => {
+            if data.len() > (AMF3_U29_MAX >> 1u32).to_u64() {
+                fail .InvalidEncoderInput
+            }
+            out.push(AMF3_BYTE_ARRAY)
+            encode_u29_into(mut out, (data.len().to_u32() << 1u32) | 1u32)?
+            vec_push_slice(mut out, data.view_of())
+        }
+    }
+}
+
+/// Encodes a single `Amf3Value` into a freshly allocated `Vec<u8>`.
+pub fn encode_amf3_value(val: Amf3Value) -> Vec<u8> fails { RtmpError } {
+    let out: Vec<u8> = Vec.new()
+    let ctx: Amf3EncodeContext = Amf3EncodeContext.new()
+    encode_amf3_into(mut out, mut ctx, val, 0u8)?
+    out
+}

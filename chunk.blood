@@ -1,0 +1,922 @@
+/// Adobe RTMP 1.0 Chunk Stream Demuxer, Muxer, and Zero-Allocation Fast-Path Iterator:
+/// - Basic Header (`1/2/3` bytes): `fmt (0..=3)` + `csid` (`2..=63` 1B, `64..=319` 2B,
+///   `64..=65599` 3B).
+/// - Message Header: `Fmt 0` (11B, `msg_stream_id` u32 LE), `Fmt 1` (7B), `Fmt 2` (3B),
+///   `Fmt 3` (0B), plus Extended Timestamp (`0xFFFFFF` -> 4B BE) on Fmt 0/1/2/3.
+/// - `ChunkDeserializer`: full stateful multi-CSID interleaved demuxer with reusable
+///   per-CSID payload buffers, dynamic `max_chunk_size` (default `128`), `Abort` support,
+///   and anti-DoS caps (`Limits.max_message_bytes`, `Limits.max_csids`).
+/// - `ChunkSerializer`: canonical Fmt 0/1/2/3 header-compressing muxer with configurable
+///   chunk size and 1/2/3-byte CSID support — 100% decodable by `rml_rtmp 0.8.0`.
+/// - `ChunkFrameIter`: fast-path zero-allocation chunk/message iterator proven under
+///   `@budget(max_heap_allocs: 0)` for CSIDs `2..=63`.
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// Basic Header & Chunk Header Types
+// ---------------------------------------------------------------------------
+
+/// Decoded RTMP Chunk Basic Header (`1`, `2`, or `3` bytes).
+@derive(Copy, Eq, Show)
+pub struct ChunkBasicHeader {
+    /// Header format type (`0`, `1`, `2`, or `3`).
+    pub fmt: u8
+    /// Chunk Stream ID (`2..=65599`).
+    pub csid: u32
+    /// Wire byte length of this basic header (`1`, `2`, or `3`).
+    pub byte_len: u8
+}
+
+/// Complete decoded RTMP chunk header state tracked per CSID.
+@derive(Copy, Eq, Show)
+pub struct ChunkHeader {
+    pub csid: u32
+    /// Current absolute RTMP timestamp (wrapping `u32` ms).
+    pub timestamp: u32
+    /// Raw 24-bit timestamp/delta field (`0xFFFFFF` signals a 4B extended timestamp).
+    pub timestamp_field: u32
+    /// Last applied timestamp delta (used when a new message starts with Fmt 3).
+    pub last_delta: u32
+    /// Message payload length in bytes (24-bit wire field).
+    pub message_length: u32
+    /// RTMP Message Type ID (`1..=22`, etc.).
+    pub type_id: u8
+    /// RTMP Message Stream ID (little-endian `u32` on the wire).
+    pub message_stream_id: u32
+    /// Whether the most recent header carried an extended timestamp (`timestamp_field == 0xFFFFFF`).
+    pub has_ext_ts: bool
+}
+
+pub fn ChunkHeader.empty(csid: u32) -> ChunkHeader {
+    ChunkHeader {
+        csid: csid,
+        timestamp: 0u32,
+        timestamp_field: 0u32,
+        last_delta: 0u32,
+        message_length: 0u32,
+        type_id: 0u8,
+        message_stream_id: 0u32,
+        has_ext_ts: false,
+    }
+}
+
+/// Decoded metadata header for a completed RTMP message.
+@derive(Copy, Eq, Show)
+pub struct RtmpMessageHeader {
+    pub csid: u32
+    pub timestamp: u32
+    pub type_id: u8
+    pub message_stream_id: u32
+    pub length: u32
+}
+
+/// Reassembled raw RTMP message payload yielded by `ChunkDeserializer`.
+pub struct RawRtmpMessage {
+    pub csid: u32
+    pub timestamp: u32
+    pub type_id: u8
+    pub message_stream_id: u32
+    pub payload: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Basic Header Parse & Encode (1B / 2B / 3B CSID)
+// ---------------------------------------------------------------------------
+
+/// Parses a 1-, 2-, or 3-byte RTMP Chunk Basic Header from `c`.
+@inline(always)
+pub fn parse_basic_header(mut c: Cursor) -> ChunkBasicHeader fails { RtmpError } {
+    let b0: u8 = c.read_u8()?
+    let fmt: u8 = (b0 >> 6u8) & 0x03u8
+    let low6: u8 = b0 & 0x3Fu8
+    if low6 == 0u8 {
+        let b1: u8 = c.read_u8()?
+        ChunkBasicHeader {
+            fmt: fmt,
+            csid: b1.to_u32() + 64u32,
+            byte_len: 2u8,
+        }
+    } else if low6 == 1u8 {
+        let b1: u8 = c.read_u8()?
+        let b2: u8 = c.read_u8()?
+        ChunkBasicHeader {
+            fmt: fmt,
+            csid: (b2.to_u32() * 256u32) + b1.to_u32() + 64u32,
+            byte_len: 3u8,
+        }
+    } else {
+        ChunkBasicHeader {
+            fmt: fmt,
+            csid: low6.to_u32(),
+            byte_len: 1u8,
+        }
+    }
+}
+
+/// Writes a canonical 1-, 2-, or 3-byte RTMP Basic Header into `out`.
+pub fn write_basic_header(mut out: Vec<u8>, fmt: u8, csid: u32) fails { RtmpError } {
+    if fmt > 3u8 {
+        fail .InvalidEncoderInput
+    }
+    if csid < MIN_CSID || csid > MAX_CSID {
+        fail .InvalidCsid { csid: csid }
+    }
+    let fmt_bits: u8 = (fmt & 0x03u8) << 6u8
+    if csid <= 63u32 {
+        out.push(fmt_bits | csid.to_u8())
+    } else if csid <= 319u32 {
+        out.push(fmt_bits)
+        out.push((csid - 64u32).to_u8())
+    } else {
+        let adj: u32 = csid - 64u32
+        out.push(fmt_bits | 1u8)
+        out.push((adj & 0xFFu32).to_u8())
+        out.push(((adj >> 8u32) & 0xFFu32).to_u8())
+    }
+}
+
+/// Writes a canonical 1-, 2-, or 3-byte RTMP Basic Header into `dst[at..]`, returning bytes written.
+pub fn write_basic_header_slice(mut dst: [u8], at: u64, fmt: u8, csid: u32) -> u64 fails { RtmpError } {
+    if fmt > 3u8 {
+        fail .InvalidEncoderInput
+    }
+    if csid < MIN_CSID || csid > MAX_CSID {
+        fail .InvalidCsid { csid: csid }
+    }
+    let avail: u64 = if at <= dst.len() { dst.len() - at } else { 0u64 }
+    let fmt_bits: u8 = (fmt & 0x03u8) << 6u8
+    if csid <= 63u32 {
+        if avail < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: avail }
+        }
+        dst[at] = fmt_bits | csid.to_u8()
+        1u64
+    } else if csid <= 319u32 {
+        if avail < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: avail }
+        }
+        dst[at] = fmt_bits
+        dst[at + 1u64] = (csid - 64u32).to_u8()
+        2u64
+    } else {
+        if avail < 3u64 {
+            fail .BufferTooSmall { needed: 3u64, available: avail }
+        }
+        let adj: u32 = csid - 64u32
+        dst[at] = fmt_bits | 1u8
+        dst[at + 1u64] = (adj & 0xFFu32).to_u8()
+        dst[at + 2u64] = ((adj >> 8u32) & 0xFFu32).to_u8()
+        3u64
+    }
+}
+
+/// Default Chunk Stream ID assignment matching Adobe RTMP & `rml_rtmp` conventions.
+@inline(always)
+pub fn default_csid_for_type(type_id: u8) -> u32 {
+    match type_id {
+        1u8 | 2u8 | 3u8 | 4u8 | 5u8 | 6u8 => 2u32,
+        15u8 | 18u8 | 19u8 => 3u32,
+        9u8 => 4u32,
+        8u8 => 5u32,
+        _ => 6u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Header Update Shared by Both Full Demuxer & Zero-Alloc Fast Path
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_wrap_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_wrap_sub(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+/// Parses the message header + optional extended timestamp for `bh` and updates `hdr` in place.
+/// `in_progress` is true when continuing an incomplete multi-chunk message on this CSID.
+priv fn decode_chunk_header_into(
+    mut c: Cursor,
+    bh: ChunkBasicHeader,
+    mut hdr: ChunkHeader,
+    has_prev: bool,
+    in_progress: bool,
+    lim: Limits,
+) fails { RtmpError } {
+    if bh.fmt == 0u8 {
+        if in_progress {
+            fail .InconsistentChunkContinuation { csid: bh.csid }
+        }
+        let raw_ts: u32 = c.read_u24_be()?
+        let msg_len: u32 = c.read_u24_be()?
+        let type_id: u8 = c.read_u8()?
+        let stream_id: u32 = c.read_u32_le()?
+        if msg_len > lim.max_message_bytes {
+            fail .MessageTooLarge { length: msg_len.to_u64(), limit: lim.max_message_bytes.to_u64() }
+        }
+        let abs_ts: u32 = if raw_ts >= EXTENDED_TIMESTAMP_MARKER {
+            c.read_u32_be()?
+        } else {
+            raw_ts
+        }
+        hdr.csid = bh.csid
+        hdr.timestamp = abs_ts
+        hdr.timestamp_field = raw_ts
+        hdr.last_delta = abs_ts
+        hdr.message_length = msg_len
+        hdr.type_id = type_id
+        hdr.message_stream_id = stream_id
+        hdr.has_ext_ts = raw_ts >= EXTENDED_TIMESTAMP_MARKER
+    } else if bh.fmt == 1u8 {
+        if !has_prev {
+            fail .NoPreviousChunkHeader { csid: bh.csid }
+        }
+        if in_progress {
+            fail .InconsistentChunkContinuation { csid: bh.csid }
+        }
+        let raw_delta: u32 = c.read_u24_be()?
+        let msg_len: u32 = c.read_u24_be()?
+        let type_id: u8 = c.read_u8()?
+        if msg_len > lim.max_message_bytes {
+            fail .MessageTooLarge { length: msg_len.to_u64(), limit: lim.max_message_bytes.to_u64() }
+        }
+        let delta: u32 = if raw_delta >= EXTENDED_TIMESTAMP_MARKER {
+            c.read_u32_be()?
+        } else {
+            raw_delta
+        }
+        hdr.timestamp = u32_wrap_add(hdr.timestamp, delta)
+        hdr.timestamp_field = raw_delta
+        hdr.last_delta = delta
+        hdr.message_length = msg_len
+        hdr.type_id = type_id
+        hdr.has_ext_ts = raw_delta >= EXTENDED_TIMESTAMP_MARKER
+    } else if bh.fmt == 2u8 {
+        if !has_prev {
+            fail .NoPreviousChunkHeader { csid: bh.csid }
+        }
+        if in_progress {
+            fail .InconsistentChunkContinuation { csid: bh.csid }
+        }
+        let raw_delta: u32 = c.read_u24_be()?
+        let delta: u32 = if raw_delta >= EXTENDED_TIMESTAMP_MARKER {
+            c.read_u32_be()?
+        } else {
+            raw_delta
+        }
+        hdr.timestamp = u32_wrap_add(hdr.timestamp, delta)
+        hdr.timestamp_field = raw_delta
+        hdr.last_delta = delta
+        hdr.has_ext_ts = raw_delta >= EXTENDED_TIMESTAMP_MARKER
+    } else {
+        // Fmt 3 (0-byte message header; inherits previous header on this CSID).
+        if !has_prev {
+            fail .NoPreviousChunkHeader { csid: bh.csid }
+        }
+        if in_progress {
+            // Continuing an existing multi-chunk message: do NOT re-apply timestamp delta,
+            // but consume the 4B extended timestamp if the first chunk used 0xFFFFFF.
+            if hdr.has_ext_ts {
+                let _ = c.read_u32_be()?
+            }
+        } else {
+            // First chunk of a new message using Fmt 3: apply prior delta (or read ext ts).
+            if hdr.has_ext_ts {
+                let ext_delta: u32 = c.read_u32_be()?
+                hdr.timestamp = u32_wrap_add(hdr.timestamp, ext_delta)
+                hdr.last_delta = ext_delta
+            } else {
+                hdr.timestamp = u32_wrap_add(hdr.timestamp, hdr.last_delta)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Stateful RTMP Chunk Stream Demuxer (`ChunkDeserializer`)
+// ---------------------------------------------------------------------------
+
+priv struct ChunkStreamSlot {
+    pub csid: u32
+    pub has_header: bool
+    pub header: ChunkHeader
+    pub partial: Vec<u8>
+}
+
+/// Stateful RTMP 1.0 Chunk Stream demuxer supporting arbitrary CSIDs (`2..=65599`),
+/// multi-CSID interleaved multi-chunk reassembly, reusable per-CSID buffers,
+/// dynamic `SetChunkSize`, `Abort`, and anti-DoS limits.
+pub struct ChunkDeserializer {
+    pub max_chunk_size: u32
+    pub limits: Limits
+    priv slots: Vec<ChunkStreamSlot>
+    priv staging: Vec<u8>
+    priv staging_pos: u64
+}
+
+pub fn ChunkDeserializer.new() -> ChunkDeserializer {
+    ChunkDeserializer.with_limits(Limits.default())
+}
+
+pub fn ChunkDeserializer.with_limits(lim: Limits) -> ChunkDeserializer {
+    ChunkDeserializer {
+        max_chunk_size: DEFAULT_CHUNK_SIZE,
+        limits: lim,
+        slots: Vec.new(),
+        staging: Vec.new(),
+        staging_pos: 0u64,
+    }
+}
+
+/// Updates the receiver chunk size (typically upon receiving a `SetChunkSize` message).
+pub fn ChunkDeserializer.set_max_chunk_size(mut d: ChunkDeserializer, new_size: u32) fails { RtmpError } {
+    if new_size == 0u32 || new_size > MAX_CHUNK_SIZE || new_size > d.limits.max_chunk_size {
+        fail .InvalidChunkSize { size: new_size }
+    }
+    d.max_chunk_size = new_size
+}
+
+/// Returns the current maximum chunk payload size in bytes.
+pub fn ChunkDeserializer.get_max_chunk_size(d: ChunkDeserializer) -> u32 {
+    d.max_chunk_size
+}
+
+/// Discards any partially reassembled payload buffered on `csid` (RTMP `AbortMessage`).
+pub fn ChunkDeserializer.abort_chunk_stream(mut d: ChunkDeserializer, csid: u32) {
+    let i: u64 = 0u64
+    while i < d.slots.len() {
+        if d.slots[i].csid == csid {
+            d.slots[i].partial.clear()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Number of distinct chunk stream IDs currently tracked.
+pub fn ChunkDeserializer.active_stream_count(d: ChunkDeserializer) -> u64 {
+    d.slots.len()
+}
+
+priv fn ChunkDeserializer.find_slot(d: ChunkDeserializer, csid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < d.slots.len() {
+        if d.slots[i].csid == csid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ChunkDeserializer.find_or_create_slot(
+    mut d: ChunkDeserializer,
+    csid: u32,
+) -> u64 fails { RtmpError } {
+    if d.find_slot(csid) is .Some(idx) {
+        return idx
+    }
+    if d.slots.len() >= d.limits.max_csids.to_u64() {
+        fail .TooManyChunkStreams { count: d.slots.len() + 1u64, limit: d.limits.max_csids.to_u64() }
+    }
+    let idx: u64 = d.slots.len()
+    d.slots.push(ChunkStreamSlot {
+        csid: csid,
+        has_header: false,
+        header: ChunkHeader.empty(csid),
+        partial: Vec.new(),
+    })
+    idx
+}
+
+/// Decodes chunks from `data[pos..]` until either a complete RTMP message is assembled
+/// (writing its payload into `out_payload` after `.clear()`, reusing its capacity!) or
+/// `data` runs out of complete chunks (returning `.None` and advancing `pos` past all
+/// fully consumed chunks).
+///
+/// NOTE: Stop and call `set_max_chunk_size()` immediately after receiving a `SetChunkSize`
+/// message before calling `read_next_into()` again!
+pub fn ChunkDeserializer.read_next_into(
+    mut d: ChunkDeserializer,
+    data: [u8],
+    mut pos: u64,
+    mut out_payload: Vec<u8>,
+) -> Option<RtmpMessageHeader> fails { RtmpError } {
+    while pos < data.len() {
+        let c: Cursor = Cursor { data: data, pos: pos }
+        // Parse basic header; if truncated on a partial TCP read, stop cleanly.
+        let bh_res: Result<ChunkBasicHeader, RtmpError> = try parse_basic_header(mut c)
+        let bh: ChunkBasicHeader = match bh_res {
+            .Ok(v) => v,
+            .Err(e) => match e {
+                .Truncated { .. } => return .None,
+                _ => fail e,
+            },
+        }
+
+        // Look up existing slot without allocating on invalid/truncated headers.
+        let existing_slot: Option<u64> = d.find_slot(bh.csid)
+        let hdr_copy: ChunkHeader = ChunkHeader.empty(bh.csid)
+        let has_prev: bool = false
+        let partial_len: u64 = 0u64
+        if existing_slot is .Some(sidx) {
+            hdr_copy = d.slots[sidx].header
+            has_prev = d.slots[sidx].has_header
+            partial_len = d.slots[sidx].partial.len()
+        }
+        let in_progress: bool = partial_len > 0u64
+
+        let hdr_res: Result<(), RtmpError> = try decode_chunk_header_into(
+            mut c,
+            bh,
+            mut hdr_copy,
+            has_prev,
+            in_progress,
+            d.limits,
+        )
+        match hdr_res {
+            .Ok(_) => {}
+            .Err(e) => match e {
+                .Truncated { .. } => return .None,
+                _ => fail e,
+            },
+        }
+
+        let msg_len: u64 = hdr_copy.message_length.to_u64()
+        if partial_len > msg_len {
+            fail .InconsistentChunkContinuation { csid: bh.csid }
+        }
+        let remaining_msg: u64 = msg_len - partial_len
+        let max_cs: u64 = d.max_chunk_size.to_u64()
+        let chunk_bytes: u64 = if remaining_msg < max_cs { remaining_msg } else { max_cs }
+
+        if c.remaining() < chunk_bytes {
+            return .None
+        }
+        let chunk_slice: [u8] = c.read_bytes(chunk_bytes)?
+        let slot_idx: u64 = match existing_slot {
+            .Some(sidx) => sidx,
+            .None => d.find_or_create_slot(bh.csid)?,
+        }
+        pos = c.pos
+
+        // Commit updated chunk header state for this CSID.
+        d.slots[slot_idx].header = hdr_copy
+        d.slots[slot_idx].has_header = true
+
+        // Fast path: message completed in a single chunk (avoid copying into partial buffer).
+        if partial_len == 0u64 && chunk_bytes == msg_len {
+            out_payload.clear()
+            vec_push_slice(mut out_payload, chunk_slice)
+            return .Some(RtmpMessageHeader {
+                csid: hdr_copy.csid,
+                timestamp: hdr_copy.timestamp,
+                type_id: hdr_copy.type_id,
+                message_stream_id: hdr_copy.message_stream_id,
+                length: hdr_copy.message_length,
+            })
+        }
+
+        // Multi-chunk path: append to per-CSID reusable buffer.
+        vec_push_slice(mut d.slots[slot_idx].partial, chunk_slice)
+        if d.slots[slot_idx].partial.len() == msg_len {
+            out_payload.clear()
+            vec_push_slice(mut out_payload, d.slots[slot_idx].partial.view_of())
+            d.slots[slot_idx].partial.clear()
+            return .Some(RtmpMessageHeader {
+                csid: hdr_copy.csid,
+                timestamp: hdr_copy.timestamp,
+                type_id: hdr_copy.type_id,
+                message_stream_id: hdr_copy.message_stream_id,
+                length: hdr_copy.message_length,
+            })
+        }
+    }
+    .None
+}
+
+/// Convenience slice-cursor decoder returning an owned `RawRtmpMessage`.
+pub fn ChunkDeserializer.read_next_message(
+    mut d: ChunkDeserializer,
+    data: [u8],
+    mut pos: u64,
+) -> Option<RawRtmpMessage> fails { RtmpError } {
+    let payload: Vec<u8> = Vec.new()
+    let .Some(hdr) = d.read_next_into(data, mut pos, mut payload)? else {
+        return .None
+    }
+    .Some(RawRtmpMessage {
+        csid: hdr.csid,
+        timestamp: hdr.timestamp,
+        type_id: hdr.type_id,
+        message_stream_id: hdr.message_stream_id,
+        payload: move payload,
+    })
+}
+
+/// Appends arbitrary network bytes into the internal incremental staging buffer.
+pub fn ChunkDeserializer.push_bytes(mut d: ChunkDeserializer, bytes: [u8]) {
+    if bytes.is_empty() {
+        return
+    }
+    if d.staging_pos >= d.staging.len() {
+        d.staging.clear()
+        d.staging_pos = 0u64
+    }
+    vec_push_slice(mut d.staging, bytes)
+}
+
+/// Pulls the next complete message from previously pushed incremental bytes.
+/// Matches `rml_rtmp::ChunkDeserializer::get_next_message` streaming semantics.
+pub fn ChunkDeserializer.next_message(mut d: ChunkDeserializer) -> Option<RawRtmpMessage> fails { RtmpError } {
+    let pos: u64 = d.staging_pos
+    let payload: Vec<u8> = Vec.new()
+    let res: Option<RtmpMessageHeader> = d.read_next_into(d.staging.view_of(), mut pos, mut payload)?
+    d.staging_pos = pos
+    if d.staging_pos >= d.staging.len() {
+        d.staging.clear()
+        d.staging_pos = 0u64
+    } else if d.staging_pos >= 4096u64 && d.staging_pos * 2u64 >= d.staging.len() {
+        let rem: u64 = d.staging.len() - d.staging_pos
+        let compacted: Vec<u8> = Vec.with_capacity(rem)
+        vec_push_slice(mut compacted, d.staging.view_of()[d.staging_pos..d.staging.len()])
+        d.staging = move compacted
+        d.staging_pos = 0u64
+    }
+    match res {
+        .Some(hdr) => .Some(RawRtmpMessage {
+            csid: hdr.csid,
+            timestamp: hdr.timestamp,
+            type_id: hdr.type_id,
+            message_stream_id: hdr.message_stream_id,
+            payload: move payload,
+        }),
+        .None => .None,
+    }
+}
+
+/// Returns the number of unconsumed staged bytes remaining in `ChunkDeserializer`.
+pub fn ChunkDeserializer.buffered_bytes(d: ChunkDeserializer) -> u64 {
+    d.staging.len() - d.staging_pos
+}
+
+// ---------------------------------------------------------------------------
+// Fast-Path Zero-Alloc Chunk Stream Iterator (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a single decoded RTMP chunk slice directly
+/// inside the caller's `[u8]` input buffer.
+@derive(Copy)
+pub struct ChunkSliceView {
+    pub csid: u32
+    pub fmt: u8
+    pub timestamp: u32
+    pub message_length: u32
+    pub type_id: u8
+    pub message_stream_id: u32
+    /// Starting byte offset of this chunk within its enclosing RTMP message.
+    pub chunk_offset: u32
+    /// True if this is the first chunk of the message (`chunk_offset == 0`).
+    pub is_first_chunk: bool
+    /// True if this chunk completes the message (`chunk_offset + payload.len() == message_length`).
+    pub is_last_chunk: bool
+    /// True if the entire RTMP message fit inside this single chunk (`is_first_chunk && is_last_chunk`).
+    pub is_single_chunk: bool
+    /// Borrowed zero-copy chunk payload slice.
+    pub payload: [u8]
+}
+
+@derive(Copy)
+priv struct FastChunkSlot {
+    pub has_header: bool
+    pub header: ChunkHeader
+    pub received_bytes: u32
+}
+
+priv fn empty_fast_slot() -> FastChunkSlot {
+    FastChunkSlot {
+        has_header: false,
+        header: ChunkHeader.empty(0u32),
+        received_bytes: 0u32,
+    }
+}
+
+/// Zero-allocation fast-path RTMP chunk stream iterator over `[u8]` for standard CSIDs `2..=63`.
+/// Keeps per-CSID header state on the stack (64 inline slots, **0 heap allocations**) and
+/// borrows every chunk payload slice directly from the input buffer.
+pub struct ChunkFrameIter {
+    pub data: [u8]
+    pub pos: u64
+    pub max_chunk_size: u32
+    pub limits: Limits
+    priv slots: [FastChunkSlot; 64]
+}
+
+pub fn ChunkFrameIter.new(data: [u8]) -> ChunkFrameIter {
+    ChunkFrameIter.with_limits(data, Limits.default())
+}
+
+pub fn ChunkFrameIter.with_limits(data: [u8], lim: Limits) -> ChunkFrameIter {
+    let e: FastChunkSlot = empty_fast_slot()
+    ChunkFrameIter {
+        data: data,
+        pos: 0u64,
+        max_chunk_size: DEFAULT_CHUNK_SIZE,
+        limits: lim,
+        slots: [
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e,
+        ],
+    }
+}
+
+/// Updates the chunk size dynamically (call immediately after seeing a `SetChunkSize` message).
+pub fn ChunkFrameIter.set_max_chunk_size(mut it: ChunkFrameIter, new_size: u32) fails { RtmpError } {
+    if new_size == 0u32 || new_size > MAX_CHUNK_SIZE || new_size > it.limits.max_chunk_size {
+        fail .InvalidChunkSize { size: new_size }
+    }
+    it.max_chunk_size = new_size
+}
+
+/// Clears partial byte progress on `csid` upon receiving an RTMP `Abort` message.
+pub fn ChunkFrameIter.abort_chunk_stream(mut it: ChunkFrameIter, csid: u32) {
+    if csid < 64u32 {
+        it.slots[csid.to_u64()].received_bytes = 0u32
+    }
+}
+
+/// Yields the next zero-copy `ChunkSliceView` from the stream with **0 heap allocations**,
+/// or `.None` cleanly at EOF. Fails on truncated or malformed chunk headers/payloads.
+pub fn ChunkFrameIter.next(mut it: ChunkFrameIter) -> Option<ChunkSliceView> fails { RtmpError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let c: Cursor = Cursor { data: it.data, pos: it.pos }
+    let bh: ChunkBasicHeader = parse_basic_header(mut c)?
+    if bh.csid >= 64u32 {
+        fail .CsidExceedsFastTable { csid: bh.csid }
+    }
+    let idx: u64 = bh.csid.to_u64()
+    let slot: FastChunkSlot = it.slots[idx]
+    let hdr: ChunkHeader = slot.header
+    let in_progress: bool = slot.received_bytes > 0u32
+
+    decode_chunk_header_into(mut c, bh, mut hdr, slot.has_header, in_progress, it.limits)?
+
+    let msg_len: u32 = hdr.message_length
+    if slot.received_bytes > msg_len {
+        fail .InconsistentChunkContinuation { csid: bh.csid }
+    }
+    let remaining_msg: u32 = msg_len - slot.received_bytes
+    let chunk_bytes: u32 = if remaining_msg < it.max_chunk_size { remaining_msg } else { it.max_chunk_size }
+    let p_start: u64 = c.pos
+    c.skip(chunk_bytes.to_u64())?
+    let p_end: u64 = c.pos
+    it.pos = p_end
+
+    let offset: u32 = slot.received_bytes
+    let next_recv: u32 = offset + chunk_bytes
+    let is_first: bool = offset == 0u32
+    let is_last: bool = next_recv == msg_len
+
+    it.slots[idx] = FastChunkSlot {
+        has_header: true,
+        header: hdr,
+        received_bytes: if is_last { 0u32 } else { next_recv },
+    }
+
+    .Some(ChunkSliceView {
+        csid: hdr.csid,
+        fmt: bh.fmt,
+        timestamp: hdr.timestamp,
+        message_length: msg_len,
+        type_id: hdr.type_id,
+        message_stream_id: hdr.message_stream_id,
+        chunk_offset: offset,
+        is_first_chunk: is_first,
+        is_last_chunk: is_last,
+        is_single_chunk: is_first && is_last,
+        payload: it.data[p_start..p_end],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Canonical RTMP Chunk Stream Muxer (`ChunkSerializer`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SerializerSlot {
+    pub csid: u32
+    pub header: ChunkHeader
+}
+
+/// Stateful RTMP 1.0 Chunk Stream serializer emitting Fmt 0/1/2/3 compressed chunks
+/// with configurable `max_chunk_size`, extended timestamps, and 1/2/3-byte CSIDs.
+/// Wire output is 100% decodable by `rml_rtmp 0.8.0` and Adobe RTMP 1.0 peers.
+pub struct ChunkSerializer {
+    pub max_chunk_size: u32
+    priv slots: Vec<SerializerSlot>
+}
+
+pub fn ChunkSerializer.new() -> ChunkSerializer {
+    ChunkSerializer {
+        max_chunk_size: DEFAULT_CHUNK_SIZE,
+        slots: Vec.new(),
+    }
+}
+
+pub fn ChunkSerializer.with_chunk_size(chunk_size: u32) -> ChunkSerializer fails { RtmpError } {
+    if chunk_size == 0u32 || chunk_size > MAX_CHUNK_SIZE {
+        fail .InvalidChunkSize { size: chunk_size }
+    }
+    ChunkSerializer {
+        max_chunk_size: chunk_size,
+        slots: Vec.new(),
+    }
+}
+
+priv fn ChunkSerializer.find_slot(s: ChunkSerializer, csid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        if s.slots[i].csid == csid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn push_u24_be_vec(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u32_be_vec(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Emits a `SetChunkSize` control chunk on CSID 2 (Fmt 0) and updates `max_chunk_size`.
+pub fn ChunkSerializer.set_max_chunk_size(
+    mut s: ChunkSerializer,
+    new_size: u32,
+    timestamp: u32,
+) -> Vec<u8> fails { RtmpError } {
+    if new_size == 0u32 || new_size > MAX_CHUNK_SIZE {
+        fail .InvalidChunkSize { size: new_size }
+    }
+    let body: Vec<u8> = Vec.with_capacity(4u64)
+    push_u32_be_vec(mut body, new_size)
+    let out: Vec<u8> = s.serialize_on_csid(2u32, 1u8, timestamp, 0u32, body.view_of(), true)?
+    s.max_chunk_size = new_size
+    out
+}
+
+/// Serializes one RTMP message onto its default CSID (`default_csid_for_type(type_id)`),
+/// automatically compressing chunk headers using Fmt 0/1/2/3 unless `force_fmt0` is true.
+pub fn ChunkSerializer.serialize_message(
+    mut s: ChunkSerializer,
+    type_id: u8,
+    timestamp: u32,
+    message_stream_id: u32,
+    payload: [u8],
+    force_fmt0: bool,
+) -> Vec<u8> fails { RtmpError } {
+    let csid: u32 = default_csid_for_type(type_id)
+    s.serialize_on_csid(csid, type_id, timestamp, message_stream_id, payload, force_fmt0)?
+}
+
+/// Serializes one RTMP message onto an explicit `csid` (`2..=65599`), returning wire bytes.
+pub fn ChunkSerializer.serialize_on_csid(
+    mut s: ChunkSerializer,
+    csid: u32,
+    type_id: u8,
+    timestamp: u32,
+    message_stream_id: u32,
+    payload: [u8],
+    force_fmt0: bool,
+) -> Vec<u8> fails { RtmpError } {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 32u64)
+    s.serialize_on_csid_into(mut out, csid, type_id, timestamp, message_stream_id, payload, force_fmt0)?
+    out
+}
+
+/// Appends one serialized RTMP message (1 or more chunks) into `out`.
+pub fn ChunkSerializer.serialize_on_csid_into(
+    mut s: ChunkSerializer,
+    mut out: Vec<u8>,
+    csid: u32,
+    type_id: u8,
+    timestamp: u32,
+    message_stream_id: u32,
+    payload: [u8],
+    force_fmt0: bool,
+) fails { RtmpError } {
+    if csid < MIN_CSID || csid > MAX_CSID {
+        fail .InvalidCsid { csid: csid }
+    }
+    if payload.len() > MAX_RTMP_MESSAGE_LENGTH.to_u64() {
+        fail .MessageTooLarge { length: payload.len(), limit: MAX_RTMP_MESSAGE_LENGTH.to_u64() }
+    }
+    let msg_len: u32 = payload.len().to_u32()
+
+    // Determine Fmt (0/1/2/3) and timestamp field for the first chunk.
+    let existing_idx: Option<u64> = s.find_slot(csid)
+    let fmt: u8 = 0u8
+    let ts_value: u32 = timestamp
+    if !force_fmt0 {
+        if existing_idx is .Some(idx) {
+            let prev: ChunkHeader = s.slots[idx].header
+            if prev.message_stream_id == message_stream_id {
+                let delta: u32 = u32_wrap_sub(timestamp, prev.timestamp)
+                ts_value = delta
+                if prev.type_id == type_id && prev.message_length == msg_len {
+                    if delta == prev.last_delta && prev.has_ext_ts == (delta >= EXTENDED_TIMESTAMP_MARKER) {
+                        fmt = 3u8
+                    } else {
+                        fmt = 2u8
+                    }
+                } else {
+                    fmt = 1u8
+                }
+            }
+        }
+    }
+
+    let has_ext: bool = ts_value >= EXTENDED_TIMESTAMP_MARKER
+    let raw_ts24: u32 = if has_ext { EXTENDED_TIMESTAMP_MARKER } else { ts_value }
+
+    // Emit first chunk (even when payload is empty).
+    let max_cs: u64 = s.max_chunk_size.to_u64()
+    let first_len: u64 = if payload.len() < max_cs { payload.len() } else { max_cs }
+    write_basic_header(mut out, fmt, csid)?
+    if fmt == 0u8 {
+        push_u24_be_vec(mut out, raw_ts24)
+        push_u24_be_vec(mut out, msg_len)
+        out.push(type_id)
+        push_u32_le_vec(mut out, message_stream_id)
+    } else if fmt == 1u8 {
+        push_u24_be_vec(mut out, raw_ts24)
+        push_u24_be_vec(mut out, msg_len)
+        out.push(type_id)
+    } else if fmt == 2u8 {
+        push_u24_be_vec(mut out, raw_ts24)
+    }
+    if has_ext {
+        push_u32_be_vec(mut out, ts_value)
+    }
+    vec_push_slice(mut out, payload[0u64..first_len])
+
+    // Emit continuation Fmt 3 chunks for payloads larger than max_chunk_size.
+    let sent: u64 = first_len
+    while sent < payload.len() {
+        let rem: u64 = payload.len() - sent
+        let n: u64 = if rem < max_cs { rem } else { max_cs }
+        write_basic_header(mut out, 3u8, csid)?
+        if has_ext {
+            push_u32_be_vec(mut out, ts_value)
+        }
+        vec_push_slice(mut out, payload[sent..sent + n])
+        sent += n
+    }
+
+    let next_hdr: ChunkHeader = ChunkHeader {
+        csid: csid,
+        timestamp: timestamp,
+        timestamp_field: raw_ts24,
+        last_delta: ts_value,
+        message_length: msg_len,
+        type_id: type_id,
+        message_stream_id: message_stream_id,
+        has_ext_ts: has_ext,
+    }
+    match existing_idx {
+        .Some(idx) => {
+            s.slots[idx].header = next_hdr
+        }
+        .None => {
+            s.slots.push(SerializerSlot { csid: csid, header: next_hdr })
+        }
+    }
+}

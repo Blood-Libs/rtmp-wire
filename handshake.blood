@@ -1,0 +1,400 @@
+/// Adobe RTMP 1.0 Handshake wire codec and Sans-I/O simple handshake state machine:
+/// - `C0`/`S0` (1-byte protocol version `3`).
+/// - `C1`/`S1` (1536 bytes: `timestamp: u32 BE`, `zero_or_version: u32 BE`, `1528B` random/digest).
+/// - `C2`/`S2` (1536 bytes: `time: u32 BE`, `time2: u32 BE`, `1528B` echo).
+/// - Zero-allocation views (`HandshakeC1S1View`, `HandshakeC2S2View`), zero-alloc slice encoders,
+///   deterministic PRNG filler (`caps: []`), and Sans-I/O `SimpleHandshake` client/server engine.
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// Handshake Constants (Adobe RTMP 1.0 Specification §5.2)
+// ---------------------------------------------------------------------------
+
+/// Standard unencrypted RTMP protocol version byte (`0x03`).
+pub const RTMP_VERSION: u8 = 3u8
+
+/// Fixed byte length of C1, S1, C2, and S2 handshake packets.
+pub const HANDSHAKE_PACKET_SIZE: u64 = 1536u64
+
+/// Fixed byte length of the random / echo body inside C1/S1/C2/S2 (`1536 - 8`).
+pub const HANDSHAKE_RANDOM_SIZE: u64 = 1528u64
+
+/// Combined length of C0 + C1 (`1 + 1536 = 1537` bytes).
+pub const HANDSHAKE_C0_C1_SIZE: u64 = 1537u64
+
+/// Combined length of S0 + S1 + S2 (`1 + 1536 + 1536 = 3073` bytes).
+pub const HANDSHAKE_S0_S1_S2_SIZE: u64 = 3073u64
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Handshake Packet Views
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc parsed C0 or S0 packet (`1` byte).
+@derive(Copy, Eq, Show)
+pub struct HandshakeC0S0 {
+    pub version: u8
+}
+
+/// Zero-alloc parsed C1 or S1 packet (`1536` bytes).
+@derive(Copy)
+pub struct HandshakeC1S1View {
+    /// Epoch timestamp in milliseconds (`u32` BE).
+    pub timestamp: u32
+    /// Must be `0` in strict RTMP 1.0 simple handshake; carries client/server version in FP9+.
+    pub zero_or_version: u32
+    /// 1528-byte random payload (or FP9 digest/key block).
+    pub random: [u8]
+}
+
+/// Zero-alloc parsed C2 or S2 packet (`1536` bytes).
+@derive(Copy)
+pub struct HandshakeC2S2View {
+    /// Timestamp echoed from peer's C1/S1 (`u32` BE).
+    pub time: u32
+    /// Local timestamp at which peer's C1/S1 was received (`u32` BE).
+    pub time2: u32
+    /// 1528-byte echo of peer's C1/S1 random block.
+    pub echo: [u8]
+}
+
+/// Combined zero-alloc view over `C0 + C1` (`1537` bytes).
+@derive(Copy)
+pub struct HandshakeC0C1View {
+    pub c0: HandshakeC0S0
+    pub c1: HandshakeC1S1View
+}
+
+/// Combined zero-alloc view over `S0 + S1 + S2` (`3073` bytes).
+@derive(Copy)
+pub struct HandshakeS0S1S2View {
+    pub s0: HandshakeC0S0
+    pub s1: HandshakeC1S1View
+    pub s2: HandshakeC2S2View
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Parsers
+// ---------------------------------------------------------------------------
+
+/// Parses and validates a 1-byte C0/S0 version packet (requires version `3`).
+pub fn parse_c0_s0(data: [u8]) -> HandshakeC0S0 fails { RtmpError } {
+    if data.len() < 1u64 {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let v: u8 = data[0u64]
+    if v != RTMP_VERSION {
+        fail .InvalidHandshakeVersion { version: v }
+    }
+    HandshakeC0S0 { version: v }
+}
+
+/// Parses a 1536-byte C1/S1 packet. If `strict_zero` is true, rejects non-zero bytes `4..8`.
+pub fn parse_c1_s1(data: [u8], strict_zero: bool) -> HandshakeC1S1View fails { RtmpError } {
+    if data.len() < HANDSHAKE_PACKET_SIZE {
+        fail .Truncated { needed: HANDSHAKE_PACKET_SIZE, available: data.len() }
+    }
+    let ts: u32 = load_u32_be(data, 0u64)
+    let zv: u32 = load_u32_be(data, 4u64)
+    if strict_zero && zv != 0u32 {
+        fail .NonZeroHandshakeField { value: zv }
+    }
+    HandshakeC1S1View {
+        timestamp: ts,
+        zero_or_version: zv,
+        random: data[8u64..HANDSHAKE_PACKET_SIZE],
+    }
+}
+
+/// Parses a 1536-byte C2/S2 packet.
+pub fn parse_c2_s2(data: [u8]) -> HandshakeC2S2View fails { RtmpError } {
+    if data.len() < HANDSHAKE_PACKET_SIZE {
+        fail .Truncated { needed: HANDSHAKE_PACKET_SIZE, available: data.len() }
+    }
+    HandshakeC2S2View {
+        time: load_u32_be(data, 0u64),
+        time2: load_u32_be(data, 4u64),
+        echo: data[8u64..HANDSHAKE_PACKET_SIZE],
+    }
+}
+
+/// Parses a combined 1537-byte `C0 + C1` payload.
+pub fn parse_c0_c1(data: [u8], strict_zero: bool) -> HandshakeC0C1View fails { RtmpError } {
+    if data.len() < HANDSHAKE_C0_C1_SIZE {
+        fail .Truncated { needed: HANDSHAKE_C0_C1_SIZE, available: data.len() }
+    }
+    let c0: HandshakeC0S0 = parse_c0_s0(data[0u64..1u64])?
+    let c1: HandshakeC1S1View = parse_c1_s1(data[1u64..HANDSHAKE_C0_C1_SIZE], strict_zero)?
+    HandshakeC0C1View { c0: c0, c1: c1 }
+}
+
+/// Parses a combined 3073-byte `S0 + S1 + S2` payload.
+pub fn parse_s0_s1_s2(data: [u8], strict_zero: bool) -> HandshakeS0S1S2View fails { RtmpError } {
+    if data.len() < HANDSHAKE_S0_S1_S2_SIZE {
+        fail .Truncated { needed: HANDSHAKE_S0_S1_S2_SIZE, available: data.len() }
+    }
+    let s0: HandshakeC0S0 = parse_c0_s0(data[0u64..1u64])?
+    let s1: HandshakeC1S1View = parse_c1_s1(data[1u64..1537u64], strict_zero)?
+    let s2: HandshakeC2S2View = parse_c2_s2(data[1537u64..HANDSHAKE_S0_S1_S2_SIZE])?
+    HandshakeS0S1S2View { s0: s0, s1: s1, s2: s2 }
+}
+
+/// Validates that a received C2/S2 packet echoes the 1528-byte random payload sent in C1/S1.
+pub fn validate_c2_s2_echo(sent_p1: HandshakeC1S1View, recv_p2: HandshakeC2S2View) fails { RtmpError } {
+    if !slice_eq(sent_p1.random, recv_p2.echo) {
+        fail .HandshakeEchoMismatch
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG & Zero-Alloc Slice Encoders
+// ---------------------------------------------------------------------------
+
+/// Deterministic xorshift64* generator for pure (`caps: []`) handshake random payload filling.
+@overflow(wrap)
+pub fn fill_handshake_random(mut dst: [u8], seed: u64) {
+    let state: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    let i: u64 = 0u64
+    let n: u64 = dst.len()
+    while i < n {
+        state = state ^ (state >> 12u64)
+        state = state ^ (state << 25u64)
+        state = state ^ (state >> 27u64)
+        let out: u64 = state * 0x2545_F491_4F6C_DD1Du64
+        let b: u64 = 0u64
+        while b < 8u64 && i < n {
+            dst[i] = ((out >> (b * 8u64)) & 0xFFu64).to_u8()
+            i += 1u64
+            b += 1u64
+        }
+    }
+}
+
+/// Writes C0/S0 (`version = 3`) into `dst[at..]`, returning `1`.
+pub fn encode_c0_s0_slice(mut dst: [u8], at: u64) -> u64 fails { RtmpError } {
+    let avail: u64 = if at <= dst.len() { dst.len() - at } else { 0u64 }
+    if avail < 1u64 {
+        fail .BufferTooSmall { needed: 1u64, available: avail }
+    }
+    dst[at] = RTMP_VERSION
+    1u64
+}
+
+/// Writes a 1536-byte C1/S1 packet into `dst[at..at + 1536]`, returning `1536`.
+pub fn encode_c1_s1_slice(
+    mut dst: [u8],
+    at: u64,
+    timestamp: u32,
+    zero_or_version: u32,
+    random_1528: [u8],
+) -> u64 fails { RtmpError } {
+    if random_1528.len() != HANDSHAKE_RANDOM_SIZE {
+        fail .InvalidEncoderInput
+    }
+    let avail: u64 = if at <= dst.len() { dst.len() - at } else { 0u64 }
+    if avail < HANDSHAKE_PACKET_SIZE {
+        fail .BufferTooSmall { needed: HANDSHAKE_PACKET_SIZE, available: avail }
+    }
+    store_u32_be(mut dst, at, timestamp)
+    store_u32_be(mut dst, at + 4u64, zero_or_version)
+    slice_copy(mut dst, at + 8u64, random_1528)
+    HANDSHAKE_PACKET_SIZE
+}
+
+/// Writes a 1536-byte C2/S2 packet into `dst[at..at + 1536]`, returning `1536`.
+pub fn encode_c2_s2_slice(
+    mut dst: [u8],
+    at: u64,
+    time: u32,
+    time2: u32,
+    echo_1528: [u8],
+) -> u64 fails { RtmpError } {
+    if echo_1528.len() != HANDSHAKE_RANDOM_SIZE {
+        fail .InvalidEncoderInput
+    }
+    let avail: u64 = if at <= dst.len() { dst.len() - at } else { 0u64 }
+    if avail < HANDSHAKE_PACKET_SIZE {
+        fail .BufferTooSmall { needed: HANDSHAKE_PACKET_SIZE, available: avail }
+    }
+    store_u32_be(mut dst, at, time)
+    store_u32_be(mut dst, at + 4u64, time2)
+    slice_copy(mut dst, at + 8u64, echo_1528)
+    HANDSHAKE_PACKET_SIZE
+}
+
+/// Builds a 1537-byte simple RTMP 1.0 `C0 + C1` packet (`zero = 0`) seeded by `seed`.
+pub fn build_simple_c0_c1(timestamp: u32, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(HANDSHAKE_C0_C1_SIZE, 0u8)
+    let sl: [u8] = out.items.slice_mut(0u64, HANDSHAKE_C0_C1_SIZE)
+    sl[0u64] = RTMP_VERSION
+    store_u32_be(mut sl, 1u64, timestamp)
+    store_u32_be(mut sl, 5u64, 0u32)
+    fill_handshake_random(mut out.items.slice_mut(9u64, HANDSHAKE_C0_C1_SIZE), seed)
+    out
+}
+
+/// Builds a 1536-byte `C2` (or `S2`) response packet echoing `peer_p1`.
+pub fn build_simple_p2(peer_p1: HandshakeC1S1View, local_recv_time: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(HANDSHAKE_PACKET_SIZE, 0u8)
+    let sl: [u8] = out.items.slice_mut(0u64, HANDSHAKE_PACKET_SIZE)
+    store_u32_be(mut sl, 0u64, peer_p1.timestamp)
+    store_u32_be(mut sl, 4u64, local_recv_time)
+    slice_copy(mut sl, 8u64, peer_p1.random)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O Simple RTMP 1.0 Handshake State Machine
+// ---------------------------------------------------------------------------
+
+/// Side of the RTMP handshake connection.
+@derive(Copy, Eq, Show)
+pub enum PeerRole {
+    Client
+    Server
+}
+
+/// Internal stage of `SimpleHandshake`.
+@derive(Copy, Eq, Show)
+pub enum HandshakeStage {
+    Uninitialized
+    WaitingForP0
+    WaitingForP1
+    WaitingForP2
+    Completed
+}
+
+/// Output of `SimpleHandshake.process_bytes`.
+pub enum HandshakeStep {
+    /// Handshake still in progress; transmit `response` (if non-empty) to the peer.
+    InProgress { pub response: Vec<u8> }
+    /// Handshake succeeded; transmit `response` (if non-empty), then pass `leftover`
+    /// bytes straight into `ChunkDeserializer`.
+    Completed { pub response: Vec<u8>, pub leftover: Vec<u8> }
+}
+
+/// Pure Sans-I/O Adobe RTMP 1.0 simple handshake state machine (Client or Server).
+pub struct SimpleHandshake {
+    pub role: PeerRole
+    pub stage: HandshakeStage
+    pub strict_zero: bool
+    pub local_time: u32
+    pub seed: u64
+    priv sent_p1: Vec<u8>
+    priv recv_buf: Vec<u8>
+}
+
+pub fn SimpleHandshake.new(role: PeerRole, local_time: u32, seed: u64) -> SimpleHandshake {
+    SimpleHandshake {
+        role: role,
+        stage: .Uninitialized,
+        strict_zero: false,
+        local_time: local_time,
+        seed: seed,
+        sent_p1: Vec.new(),
+        recv_buf: Vec.new(),
+    }
+}
+
+pub fn SimpleHandshake.with_strict_zero(
+    role: PeerRole,
+    local_time: u32,
+    seed: u64,
+    strict_zero: bool,
+) -> SimpleHandshake {
+    SimpleHandshake {
+        role: role,
+        stage: .Uninitialized,
+        strict_zero: strict_zero,
+        local_time: local_time,
+        seed: seed,
+        sent_p1: Vec.new(),
+        recv_buf: Vec.new(),
+    }
+}
+
+/// Generates outbound `C0 + C1` (for Client) or `S0 + S1` (for Server) and advances to `WaitingForP0`.
+pub fn SimpleHandshake.generate_p0_p1(mut hs: SimpleHandshake) -> Vec<u8> fails { RtmpError } {
+    if !(hs.stage is .Uninitialized) {
+        fail .HandshakeInvalidState
+    }
+    let p0_p1: Vec<u8> = build_simple_c0_c1(hs.local_time, hs.seed)
+    hs.sent_p1.clear()
+    vec_push_slice(mut hs.sent_p1, p0_p1.view_of()[1u64..HANDSHAKE_C0_C1_SIZE])
+    hs.stage = .WaitingForP0
+    p0_p1
+}
+
+/// Feeds incoming bytes from the peer and returns any outbound handshake bytes and/or
+/// trailing RTMP chunk bytes once the handshake completes.
+pub fn SimpleHandshake.process_bytes(
+    mut hs: SimpleHandshake,
+    incoming: [u8],
+    peer_recv_time: u32,
+) -> HandshakeStep fails { RtmpError } {
+    if hs.stage is .Completed {
+        fail .HandshakeInvalidState
+    }
+    vec_push_slice(mut hs.recv_buf, incoming)
+    let response: Vec<u8> = Vec.new()
+
+    if hs.stage is .Uninitialized {
+        let p0_p1: Vec<u8> = hs.generate_p0_p1()?
+        vec_push_slice(mut response, p0_p1.view_of())
+    }
+
+    let consumed: u64 = 0u64
+    loop {
+        let avail: u64 = hs.recv_buf.len() - consumed
+        match hs.stage {
+            .WaitingForP0 => {
+                if avail < 1u64 {
+                    break
+                }
+                let _ = parse_c0_s0(hs.recv_buf.view_of()[consumed..consumed + 1u64])?
+                consumed += 1u64
+                hs.stage = .WaitingForP1
+            }
+            .WaitingForP1 => {
+                if avail < HANDSHAKE_PACKET_SIZE {
+                    break
+                }
+                let p1_slice: [u8] = hs.recv_buf.view_of()[consumed..consumed + HANDSHAKE_PACKET_SIZE]
+                let p1: HandshakeC1S1View = parse_c1_s1(p1_slice, hs.strict_zero)?
+                let p2: Vec<u8> = build_simple_p2(p1, peer_recv_time)
+                vec_push_slice(mut response, p2.view_of())
+                consumed += HANDSHAKE_PACKET_SIZE
+                hs.stage = .WaitingForP2
+            }
+            .WaitingForP2 => {
+                if avail < HANDSHAKE_PACKET_SIZE {
+                    break
+                }
+                let p2_slice: [u8] = hs.recv_buf.view_of()[consumed..consumed + HANDSHAKE_PACKET_SIZE]
+                let recv_p2: HandshakeC2S2View = parse_c2_s2(p2_slice)?
+                let sent_p1: HandshakeC1S1View = parse_c1_s1(hs.sent_p1.view_of(), false)?
+                validate_c2_s2_echo(sent_p1, recv_p2)?
+                consumed += HANDSHAKE_PACKET_SIZE
+                hs.stage = .Completed
+                break
+            }
+            .Uninitialized | .Completed => break,
+        }
+    }
+
+    // Compact remaining buffered bytes.
+    if consumed > 0u64 {
+        let rem: u64 = hs.recv_buf.len() - consumed
+        let next_buf: Vec<u8> = Vec.with_capacity(rem)
+        if rem > 0u64 {
+            vec_push_slice(mut next_buf, hs.recv_buf.view_of()[consumed..hs.recv_buf.len()])
+        }
+        hs.recv_buf = move next_buf
+    }
+
+    if hs.stage is .Completed {
+        let leftover: Vec<u8> = std.mem.take(mut hs.recv_buf)
+        .Completed { response: move response, leftover: move leftover }
+    } else {
+        .InProgress { response: move response }
+    }
+}

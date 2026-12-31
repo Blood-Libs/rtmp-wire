@@ -1,0 +1,976 @@
+/// Complete Adobe RTMP 1.0 Message Payloads, FLV Audio/Video (and Enhanced-RTMP FourCC)
+/// Tag Header Parsers, Zero-Alloc `Aggregate (22)` Iterator, and AMF0/AMF3 Command/Data Codecs:
+/// - Protocol Control: `1 SetChunkSize`, `2 Abort`, `3 Acknowledgement`, `4 UserControl`,
+///   `5 WindowAcknowledgementSize`, `6 SetPeerBandwidth` (`Hard`/`Soft`/`Dynamic`).
+/// - Media: `8 AudioData` (FLV Audio Tag: AAC/MP3/Opus/PCM/Enhanced-RTMP FourCC, rate, size,
+///   stereo, `AacPacketType`), `9 VideoData` (FLV Video Tag: FrameType, AVC/HEVC/AV1/VP9
+///   Enhanced-RTMP FourCC, `AvcPacketType`, signed 24-bit `CompositionTime`).
+/// - Metadata & Commands: `15/18 Amf3Data/Amf0Data`, `17/20 Amf3Command/Amf0Command`
+///   (`connect`, `releaseStream`, `FCPublish`, `createStream`, `publish`, `play`, `_result`,
+///   `_error`, `onStatus`, `deleteStream`, `FCUnpublish`), `22 Aggregate` (zero-alloc iterator).
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// RTMP 1.0 Message Type IDs
+// ---------------------------------------------------------------------------
+
+pub const MSG_SET_CHUNK_SIZE: u8 = 1u8
+pub const MSG_ABORT: u8 = 2u8
+pub const MSG_ACKNOWLEDGEMENT: u8 = 3u8
+pub const MSG_USER_CONTROL: u8 = 4u8
+pub const MSG_WINDOW_ACK_SIZE: u8 = 5u8
+pub const MSG_SET_PEER_BANDWIDTH: u8 = 6u8
+pub const MSG_AUDIO: u8 = 8u8
+pub const MSG_VIDEO: u8 = 9u8
+pub const MSG_AMF3_DATA: u8 = 15u8
+pub const MSG_AMF3_SHARED_OBJECT: u8 = 16u8
+pub const MSG_AMF3_COMMAND: u8 = 17u8
+pub const MSG_AMF0_DATA: u8 = 18u8
+pub const MSG_AMF0_SHARED_OBJECT: u8 = 19u8
+pub const MSG_AMF0_COMMAND: u8 = 20u8
+pub const MSG_AGGREGATE: u8 = 22u8
+
+// ---------------------------------------------------------------------------
+// Protocol Control & User Control Types
+// ---------------------------------------------------------------------------
+
+/// `SetPeerBandwidth` limit type byte (RTMP 1.0 §5.4.5).
+@derive(Copy, Eq, Show)
+pub enum PeerBandwidthLimitType {
+    Hard
+    Soft
+    Dynamic
+}
+
+pub fn PeerBandwidthLimitType.from_u8(raw: u8) -> PeerBandwidthLimitType fails { RtmpError } {
+    match raw {
+        0u8 => .Hard,
+        1u8 => .Soft,
+        2u8 => .Dynamic,
+        _ => fail .InvalidBandwidthLimitType { raw: raw },
+    }
+}
+
+pub fn PeerBandwidthLimitType.to_u8(t: PeerBandwidthLimitType) -> u8 {
+    match t {
+        .Hard => 0u8,
+        .Soft => 1u8,
+        .Dynamic => 2u8,
+    }
+}
+
+/// RTMP `UserControl (4)` event types (Adobe RTMP 1.0 §6.2 + BufferEmpty/BufferReady).
+@derive(Copy, Eq, Show)
+pub enum UserControlEvent {
+    StreamBegin { pub stream_id: u32 }
+    StreamEof { pub stream_id: u32 }
+    StreamDry { pub stream_id: u32 }
+    SetBufferLength { pub stream_id: u32, pub buffer_length_ms: u32 }
+    StreamIsRecorded { pub stream_id: u32 }
+    PingRequest { pub timestamp: u32 }
+    PingResponse { pub timestamp: u32 }
+    BufferEmpty { pub stream_id: u32 }
+    BufferReady { pub stream_id: u32 }
+}
+
+/// Wire 16-bit event type code for a `UserControlEvent`.
+pub fn UserControlEvent.event_code(ev: UserControlEvent) -> u16 {
+    match ev {
+        .StreamBegin { .. } => 0u16,
+        .StreamEof { .. } => 1u16,
+        .StreamDry { .. } => 2u16,
+        .SetBufferLength { .. } => 3u16,
+        .StreamIsRecorded { .. } => 4u16,
+        .PingRequest { .. } => 6u16,
+        .PingResponse { .. } => 7u16,
+        .BufferEmpty { .. } => 31u16,
+        .BufferReady { .. } => 32u16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Protocol Control Decoders
+// ---------------------------------------------------------------------------
+
+/// Decodes a `SetChunkSize (1)` payload (4B BE, MSB must be 0, value >= 1).
+@inline(always)
+pub fn decode_set_chunk_size(payload: [u8]) -> u32 fails { RtmpError } {
+    if payload.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: payload.len() }
+    }
+    let size: u32 = load_u32_be(payload, 0u64)
+    if size == 0u32 || size > MAX_CHUNK_SIZE {
+        fail .InvalidChunkSize { size: size }
+    }
+    size
+}
+
+/// Decodes an `AbortMessage (2)` payload (4B BE CSID).
+@inline(always)
+pub fn decode_abort(payload: [u8]) -> u32 fails { RtmpError } {
+    if payload.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: payload.len() }
+    }
+    load_u32_be(payload, 0u64)
+}
+
+/// Decodes an `Acknowledgement (3)` payload (4B BE sequence number).
+@inline(always)
+pub fn decode_acknowledgement(payload: [u8]) -> u32 fails { RtmpError } {
+    if payload.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: payload.len() }
+    }
+    load_u32_be(payload, 0u64)
+}
+
+/// Decodes a `WindowAcknowledgementSize (5)` payload (4B BE window size).
+@inline(always)
+pub fn decode_window_ack_size(payload: [u8]) -> u32 fails { RtmpError } {
+    if payload.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: payload.len() }
+    }
+    load_u32_be(payload, 0u64)
+}
+
+/// Parsed `SetPeerBandwidth (6)` payload (`@derive(Copy)` zero-alloc).
+@derive(Copy, Eq, Show)
+pub struct SetPeerBandwidth {
+    pub size: u32
+    pub limit_type: PeerBandwidthLimitType
+}
+
+/// Decodes a `SetPeerBandwidth (6)` payload (4B BE window size + 1B limit type).
+@inline(always)
+pub fn decode_set_peer_bandwidth(payload: [u8]) -> SetPeerBandwidth fails { RtmpError } {
+    if payload.len() < 5u64 {
+        fail .Truncated { needed: 5u64, available: payload.len() }
+    }
+    let size: u32 = load_u32_be(payload, 0u64)
+    let lt: PeerBandwidthLimitType = PeerBandwidthLimitType.from_u8(payload[4u64])?
+    SetPeerBandwidth { size: size, limit_type: lt }
+}
+
+/// Decodes a `UserControlEvent (4)` payload (2B BE event type + 4B/8B event data).
+@inline(always)
+pub fn decode_user_control(payload: [u8]) -> UserControlEvent fails { RtmpError } {
+    if payload.len() < 6u64 {
+        fail .Truncated { needed: 6u64, available: payload.len() }
+    }
+    let ev: u16 = load_u16_be(payload, 0u64)
+    let v1: u32 = load_u32_be(payload, 2u64)
+    match ev {
+        0u16 => .StreamBegin { stream_id: v1 },
+        1u16 => .StreamEof { stream_id: v1 },
+        2u16 => .StreamDry { stream_id: v1 },
+        3u16 => {
+            if payload.len() < 10u64 {
+                fail .Truncated { needed: 10u64, available: payload.len() }
+            }
+            let v2: u32 = load_u32_be(payload, 6u64)
+            .SetBufferLength { stream_id: v1, buffer_length_ms: v2 }
+        }
+        4u16 => .StreamIsRecorded { stream_id: v1 },
+        6u16 => .PingRequest { timestamp: v1 },
+        7u16 => .PingResponse { timestamp: v1 },
+        31u16 => .BufferEmpty { stream_id: v1 },
+        32u16 => .BufferReady { stream_id: v1 },
+        _ => fail .InvalidUserControlEvent { event_type: ev },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLV Audio Tag Header Parser (Legacy FLV + Enhanced-RTMP Audio FourCC)
+// ---------------------------------------------------------------------------
+
+/// Well-known Enhanced-RTMP FourCC audio/video codec tags (big-endian ASCII).
+pub const FOURCC_AVC1: u32 = 0x6176_6331u32 // "avc1"
+pub const FOURCC_HVC1: u32 = 0x6876_6331u32 // "hvc1"
+pub const FOURCC_AV01: u32 = 0x6176_3031u32 // "av01"
+pub const FOURCC_VP09: u32 = 0x7670_3039u32 // "vp09"
+pub const FOURCC_OPUS: u32 = 0x4F70_7573u32 // "Opus"
+pub const FOURCC_MP4A: u32 = 0x6D70_3461u32 // "mp4a"
+pub const FOURCC_FLAC: u32 = 0x664C_6143u32 // "fLaC"
+
+/// FLV Audio SoundFormat (4-bit codec ID).
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    LinearPcmPlatform
+    Adpcm
+    Mp3
+    LinearPcmLe
+    Nellymoser16k
+    Nellymoser8k
+    Nellymoser
+    G711ALaw
+    G711MuLaw
+    ExHeader
+    Aac
+    Speex
+    OpusLegacy
+    Mp3_8k
+    DeviceSpecific
+    Unknown { pub id: u8 }
+}
+
+pub fn AudioCodec.from_id(id: u8) -> AudioCodec {
+    match id {
+        0u8 => .LinearPcmPlatform,
+        1u8 => .Adpcm,
+        2u8 => .Mp3,
+        3u8 => .LinearPcmLe,
+        4u8 => .Nellymoser16k,
+        5u8 => .Nellymoser8k,
+        6u8 => .Nellymoser,
+        7u8 => .G711ALaw,
+        8u8 => .G711MuLaw,
+        9u8 => .ExHeader,
+        10u8 => .Aac,
+        11u8 => .Speex,
+        13u8 => .OpusLegacy,
+        14u8 => .Mp3_8k,
+        15u8 => .DeviceSpecific,
+        _ => .Unknown { id: id },
+    }
+}
+
+/// FLV AAC packet type byte (`0` = AudioSpecificConfig, `1` = raw AAC frame).
+@derive(Copy, Eq, Show)
+pub enum AacPacketType {
+    SequenceHeader
+    Raw
+    Unknown { pub raw: u8 }
+}
+
+/// Enhanced-RTMP audio packet type (4-bit lower nibble when `SoundFormat == 9`).
+@derive(Copy, Eq, Show)
+pub enum ExAudioPacketType {
+    SequenceStart
+    CodedFrames
+    SequenceEnd
+    MultichannelConfig
+    Multitrack
+    ModEx
+    Unknown { pub raw: u8 }
+}
+
+/// Zero-allocation parsed FLV / Enhanced-RTMP Audio Tag Header.
+@derive(Copy, Eq, Show)
+pub struct FlvAudioHeader {
+    pub codec: AudioCodec
+    /// Sample rate in Hz (`5500`, `11025`, `22050`, `44100`, or `0` for Enhanced-RTMP).
+    pub sample_rate_hz: u32
+    /// True for 16-bit samples, false for 8-bit.
+    pub is_16bit: bool
+    /// True for stereo, false for mono.
+    pub is_stereo: bool
+    /// Present for legacy AAC (`SoundFormat == 10`).
+    pub aac_packet_type: Option<AacPacketType>
+    /// True if this tag uses Enhanced-RTMP `SoundFormat == 9` (`ExHeader`).
+    pub is_enhanced: bool
+    /// Enhanced-RTMP audio packet type when `is_enhanced` is true.
+    pub ex_packet_type: Option<ExAudioPacketType>
+    /// Enhanced-RTMP 4-byte ASCII FourCC (e.g. `FOURCC_OPUS`, `FOURCC_MP4A`) when `is_enhanced`.
+    pub fourcc: u32
+    /// Byte offset inside the `AudioData` payload where raw codec data starts.
+    pub payload_offset: u64
+}
+
+/// Parses a legacy FLV Audio tag header or Enhanced-RTMP Audio ExHeader (`@budget(max_heap_allocs: 0)`).
+pub fn parse_flv_audio_header(data: [u8]) -> FlvAudioHeader fails { RtmpError } {
+    if data.is_empty() {
+        fail .InvalidFlvAudioTag
+    }
+    let b0: u8 = data[0u64]
+    let fmt_id: u8 = (b0 >> 4u8) & 0x0Fu8
+    let codec: AudioCodec = AudioCodec.from_id(fmt_id)
+
+    if fmt_id == 9u8 {
+        // Enhanced RTMP Audio ExHeader: 1B (9 << 4 | packet_type) + 4B FourCC
+        if data.len() < 5u64 {
+            fail .Truncated { needed: 5u64, available: data.len() }
+        }
+        let pt_raw: u8 = b0 & 0x0Fu8
+        let ex_pt: ExAudioPacketType = match pt_raw {
+            0u8 => .SequenceStart,
+            1u8 => .CodedFrames,
+            2u8 => .SequenceEnd,
+            4u8 => .MultichannelConfig,
+            5u8 => .Multitrack,
+            7u8 => .ModEx,
+            _ => .Unknown { raw: pt_raw },
+        }
+        let fourcc: u32 = load_u32_be(data, 1u64)
+        return FlvAudioHeader {
+            codec: codec,
+            sample_rate_hz: 0u32,
+            is_16bit: true,
+            is_stereo: true,
+            aac_packet_type: .None,
+            is_enhanced: true,
+            ex_packet_type: .Some(ex_pt),
+            fourcc: fourcc,
+            payload_offset: 5u64,
+        }
+    }
+
+    let rate_bits: u8 = (b0 >> 2u8) & 0x03u8
+    let rate_hz: u32 = match rate_bits {
+        0u8 => 5500u32,
+        1u8 => 11025u32,
+        2u8 => 22050u32,
+        _ => 44100u32,
+    }
+    let is_16bit: bool = (b0 & 0x02u8) != 0u8
+    let is_stereo: bool = (b0 & 0x01u8) != 0u8
+
+    if fmt_id == 10u8 {
+        if data.len() < 2u64 {
+            fail .Truncated { needed: 2u64, available: data.len() }
+        }
+        let apt_raw: u8 = data[1u64]
+        let apt: AacPacketType = match apt_raw {
+            0u8 => .SequenceHeader,
+            1u8 => .Raw,
+            _ => .Unknown { raw: apt_raw },
+        }
+        return FlvAudioHeader {
+            codec: codec,
+            sample_rate_hz: rate_hz,
+            is_16bit: is_16bit,
+            is_stereo: is_stereo,
+            aac_packet_type: .Some(apt),
+            is_enhanced: false,
+            ex_packet_type: .None,
+            fourcc: 0u32,
+            payload_offset: 2u64,
+        }
+    }
+
+    FlvAudioHeader {
+        codec: codec,
+        sample_rate_hz: rate_hz,
+        is_16bit: is_16bit,
+        is_stereo: is_stereo,
+        aac_packet_type: .None,
+        is_enhanced: false,
+        ex_packet_type: .None,
+        fourcc: 0u32,
+        payload_offset: 1u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLV Video Tag Header Parser (Legacy FLV/AVC + Enhanced-RTMP Video FourCC)
+// ---------------------------------------------------------------------------
+
+/// FLV / Enhanced-RTMP Video frame type (3/4-bit code).
+@derive(Copy, Eq, Show)
+pub enum VideoFrameType {
+    KeyFrame
+    InterFrame
+    DisposableInterFrame
+    GeneratedKeyFrame
+    VideoInfoCommand
+    Unknown { pub id: u8 }
+}
+
+pub fn VideoFrameType.from_id(id: u8) -> VideoFrameType {
+    match id {
+        1u8 => .KeyFrame,
+        2u8 => .InterFrame,
+        3u8 => .DisposableInterFrame,
+        4u8 => .GeneratedKeyFrame,
+        5u8 => .VideoInfoCommand,
+        _ => .Unknown { id: id },
+    }
+}
+
+/// Legacy FLV Video Codec ID (4-bit lower nibble).
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    Jpeg
+    SorensonH263
+    ScreenVideo
+    On2Vp6
+    On2Vp6Alpha
+    ScreenVideo2
+    Avc
+    HevcLegacy
+    EnhancedFourCc
+    Unknown { pub id: u8 }
+}
+
+/// AVC / legacy HEVC packet type byte (`0` = SequenceHeader, `1` = NALU, `2` = EndOfSequence).
+@derive(Copy, Eq, Show)
+pub enum AvcPacketType {
+    SequenceHeader
+    Nalu
+    EndOfSequence
+    Unknown { pub raw: u8 }
+}
+
+/// Enhanced-RTMP Video packet type (4-bit lower nibble when `IsExHeader == 1`).
+@derive(Copy, Eq, Show)
+pub enum ExVideoPacketType {
+    SequenceStart
+    CodedFrames
+    SequenceEnd
+    CodedFramesX
+    Metadata
+    Mpeg2TsSequenceStart
+    Multitrack
+    ModEx
+    Unknown { pub raw: u8 }
+}
+
+/// Zero-allocation parsed FLV / AVC / Enhanced-RTMP Video Tag Header.
+@derive(Copy, Eq, Show)
+pub struct FlvVideoHeader {
+    pub frame_type: VideoFrameType
+    pub codec: VideoCodec
+    /// True when bit 7 (`IsExHeader`) is set (Enhanced-RTMP HEVC/AV1/VP9/AVC FourCC).
+    pub is_enhanced: bool
+    /// Present for legacy AVC (`7`) / HEVC (`12`).
+    pub avc_packet_type: Option<AvcPacketType>
+    /// Present for Enhanced-RTMP (`is_enhanced == true`).
+    pub ex_packet_type: Option<ExVideoPacketType>
+    /// Enhanced-RTMP 4-byte ASCII FourCC (`hvc1`, `av01`, `vp09`, `avc1`) when `is_enhanced`.
+    pub fourcc: u32
+    /// Signed 24-bit composition time offset in ms (`PTS - DTS`).
+    pub composition_time_ms: i32
+    /// Byte offset inside the `VideoData` payload where codec bitstream data starts.
+    pub payload_offset: u64
+}
+
+/// Parses a legacy FLV/AVC Video tag header or Enhanced-RTMP Video ExHeader (`@budget(max_heap_allocs: 0)`).
+pub fn parse_flv_video_header(data: [u8]) -> FlvVideoHeader fails { RtmpError } {
+    if data.is_empty() {
+        fail .InvalidFlvVideoTag
+    }
+    let b0: u8 = data[0u64]
+    let is_ex: bool = (b0 & 0x80u8) != 0u8
+
+    if is_ex {
+        let ft_id: u8 = (b0 >> 4u8) & 0x07u8
+        let pt_raw: u8 = b0 & 0x0Fu8
+        let ft: VideoFrameType = VideoFrameType.from_id(ft_id)
+        let ex_pt: ExVideoPacketType = match pt_raw {
+            0u8 => .SequenceStart,
+            1u8 => .CodedFrames,
+            2u8 => .SequenceEnd,
+            3u8 => .CodedFramesX,
+            4u8 => .Metadata,
+            5u8 => .Mpeg2TsSequenceStart,
+            6u8 => .Multitrack,
+            7u8 => .ModEx,
+            _ => .Unknown { raw: pt_raw },
+        }
+        if data.len() < 5u64 {
+            fail .Truncated { needed: 5u64, available: data.len() }
+        }
+        let fourcc: u32 = load_u32_be(data, 1u64)
+        // Per Enhanced-RTMP spec, CodedFrames (1) for non-command frames carries a 3B SI24 CTS
+        // (for hvc1/avc1; CodedFramesX (3) omits CTS).
+        if pt_raw == 1u8 && ft_id != 5u8 && (fourcc == FOURCC_HVC1 || fourcc == FOURCC_AVC1) {
+            if data.len() < 8u64 {
+                fail .Truncated { needed: 8u64, available: data.len() }
+            }
+            let cts: i32 = load_i24_be(data, 5u64)
+            return FlvVideoHeader {
+                frame_type: ft,
+                codec: .EnhancedFourCc,
+                is_enhanced: true,
+                avc_packet_type: .None,
+                ex_packet_type: .Some(ex_pt),
+                fourcc: fourcc,
+                composition_time_ms: cts,
+                payload_offset: 8u64,
+            }
+        }
+        return FlvVideoHeader {
+            frame_type: ft,
+            codec: .EnhancedFourCc,
+            is_enhanced: true,
+            avc_packet_type: .None,
+            ex_packet_type: .Some(ex_pt),
+            fourcc: fourcc,
+            composition_time_ms: 0i32,
+            payload_offset: 5u64,
+        }
+    }
+
+    let ft_id: u8 = (b0 >> 4u8) & 0x0Fu8
+    let cid: u8 = b0 & 0x0Fu8
+    let ft: VideoFrameType = VideoFrameType.from_id(ft_id)
+    let codec: VideoCodec = match cid {
+        1u8 => .Jpeg,
+        2u8 => .SorensonH263,
+        3u8 => .ScreenVideo,
+        4u8 => .On2Vp6,
+        5u8 => .On2Vp6Alpha,
+        6u8 => .ScreenVideo2,
+        7u8 => .Avc,
+        12u8 => .HevcLegacy,
+        _ => .Unknown { id: cid },
+    }
+
+    if (cid == 7u8 || cid == 12u8) && ft_id != 5u8 {
+        if data.len() < 5u64 {
+            fail .Truncated { needed: 5u64, available: data.len() }
+        }
+        let apt_raw: u8 = data[1u64]
+        let apt: AvcPacketType = match apt_raw {
+            0u8 => .SequenceHeader,
+            1u8 => .Nalu,
+            2u8 => .EndOfSequence,
+            _ => .Unknown { raw: apt_raw },
+        }
+        let cts: i32 = load_i24_be(data, 2u64)
+        return FlvVideoHeader {
+            frame_type: ft,
+            codec: codec,
+            is_enhanced: false,
+            avc_packet_type: .Some(apt),
+            ex_packet_type: .None,
+            fourcc: 0u32,
+            composition_time_ms: cts,
+            payload_offset: 5u64,
+        }
+    }
+
+    FlvVideoHeader {
+        frame_type: ft,
+        codec: codec,
+        is_enhanced: false,
+        avc_packet_type: .None,
+        ex_packet_type: .None,
+        fourcc: 0u32,
+        composition_time_ms: 0i32,
+        payload_offset: 1u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate Message (Type 22) Zero-Allocation Sub-Message Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of one sub-message inside an RTMP `Aggregate (22)` payload.
+@derive(Copy)
+pub struct AggregateSubMessageView {
+    pub type_id: u8
+    pub timestamp: u32
+    pub stream_id: u32
+    pub data: [u8]
+}
+
+/// Zero-allocation iterator over FLV-framed sub-messages inside an `Aggregate (22)` payload.
+/// Validates the 4-byte trailing FLV back-pointer (`== 11 + data_size`) on every entry.
+@derive(Copy)
+pub struct AggregateIter {
+    pub cur: Cursor
+}
+
+pub fn AggregateIter.new(payload: [u8]) -> AggregateIter {
+    AggregateIter { cur: Cursor.new(payload) }
+}
+
+pub fn AggregateIter.next(mut it: AggregateIter) -> Option<AggregateSubMessageView> fails { RtmpError } {
+    if it.cur.is_empty() {
+        return .None
+    }
+    if it.cur.remaining() < 15u64 {
+        fail .InvalidAggregateMessage
+    }
+    let type_id: u8 = it.cur.read_u8()?
+    let data_size: u32 = it.cur.read_u24_be()?
+    let ts_lo24: u32 = it.cur.read_u24_be()?
+    let ts_hi8: u8 = it.cur.read_u8()?
+    let timestamp: u32 = (ts_hi8.to_u32() << 24u32) | ts_lo24
+    let stream_id: u32 = it.cur.read_u24_be()?
+    let d_start: u64 = it.cur.pos
+    it.cur.skip(data_size.to_u64())?
+    let d_end: u64 = it.cur.pos
+    let back_ptr: u32 = it.cur.read_u32_be()?
+    let expected_ptr: u32 = data_size + 11u32
+    if back_ptr != expected_ptr {
+        fail .InvalidAggregateMessage
+    }
+    .Some(AggregateSubMessageView {
+        type_id: type_id,
+        timestamp: timestamp,
+        stream_id: stream_id,
+        data: it.cur.data[d_start..d_end],
+    })
+}
+
+/// Encodes one sub-message entry into an `Aggregate (22)` buffer.
+pub fn push_aggregate_submessage(
+    mut out: Vec<u8>,
+    type_id: u8,
+    timestamp: u32,
+    stream_id: u32,
+    data: [u8],
+) fails { RtmpError } {
+    if data.len() > MAX_RTMP_MESSAGE_LENGTH.to_u64() || stream_id > MAX_RTMP_MESSAGE_LENGTH {
+        fail .InvalidEncoderInput
+    }
+    let sz: u32 = data.len().to_u32()
+    out.push(type_id)
+    push_u24_be_vec(mut out, sz)
+    push_u24_be_vec(mut out, timestamp & 0x00FF_FFFFu32)
+    out.push(((timestamp >> 24u32) & 0xFFu32).to_u8())
+    push_u24_be_vec(mut out, stream_id)
+    vec_push_slice(mut out, data)
+    push_u32_be_vec(mut out, sz + 11u32)
+}
+
+// ---------------------------------------------------------------------------
+// Standard RTMP Command & Data Name Classifier (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Well-known RTMP 1.0 NetConnection / NetStream command names.
+@derive(Copy, Eq, Show)
+pub enum CommandKind {
+    Connect
+    ReleaseStream
+    FcPublish
+    CreateStream
+    Publish
+    Play
+    Result
+    Error
+    OnStatus
+    DeleteStream
+    FcUnpublish
+    CloseStream
+    Other
+}
+
+/// Classifies an RTMP command name byte slice with zero heap allocations.
+pub fn CommandKind.from_bytes(name: [u8]) -> CommandKind {
+    if slice_eq_str(name, "connect") { return .Connect }
+    if slice_eq_str(name, "releaseStream") { return .ReleaseStream }
+    if slice_eq_str(name, "FCPublish") { return .FcPublish }
+    if slice_eq_str(name, "createStream") { return .CreateStream }
+    if slice_eq_str(name, "publish") { return .Publish }
+    if slice_eq_str(name, "play") { return .Play }
+    if slice_eq_str(name, "_result") { return .Result }
+    if slice_eq_str(name, "_error") { return .Error }
+    if slice_eq_str(name, "onStatus") { return .OnStatus }
+    if slice_eq_str(name, "deleteStream") { return .DeleteStream }
+    if slice_eq_str(name, "FCUnpublish") { return .FcUnpublish }
+    if slice_eq_str(name, "closeStream") { return .CloseStream }
+    .Other
+}
+
+/// Zero-allocation parsed view of an `Amf0Command (20)` (or `17`) payload.
+pub struct Amf0CommandView {
+    pub command_name: [u8]
+    pub kind: CommandKind
+    pub transaction_id: f64
+    pub transaction_id_bits: u64
+    pub command_object: Amf0ValueView
+    /// Remaining raw AMF0 bytes for `additional_arguments` (iterate via `Amf0Cursor`).
+    pub additional_args_raw: [u8]
+}
+
+/// Parses an AMF0 command payload (`command_name`, `transaction_id`, `command_object`,
+/// plus remaining args slice) with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub fn parse_amf0_command_view(payload: [u8], lim: Limits) -> Amf0CommandView fails { RtmpError } {
+    let pos: u64 = 0u64
+    if pos >= payload.len() {
+        fail .InvalidMessageFormat { type_id: MSG_AMF0_COMMAND }
+    }
+    let v_name: Amf0ValueView = parse_amf0_view_at(payload, mut pos, lim, 0u8)?
+    let name_bytes: [u8] = match v_name {
+        .String { bytes } => bytes,
+        .LongString { bytes } => bytes,
+        _ => fail .InvalidMessageFormat { type_id: MSG_AMF0_COMMAND },
+    }
+    if pos >= payload.len() {
+        fail .InvalidMessageFormat { type_id: MSG_AMF0_COMMAND }
+    }
+    let v_tx: Amf0ValueView = parse_amf0_view_at(payload, mut pos, lim, 0u8)?
+    let tx_val: f64 = 0.0
+    let tx_bits: u64 = 0u64
+    match v_tx {
+        .Number { value, bits } => {
+            tx_val = value
+            tx_bits = bits
+        }
+        _ => fail .InvalidMessageFormat { type_id: MSG_AMF0_COMMAND },
+    }
+    if pos >= payload.len() {
+        fail .InvalidMessageFormat { type_id: MSG_AMF0_COMMAND }
+    }
+    let cmd_obj: Amf0ValueView = parse_amf0_view_at(payload, mut pos, lim, 0u8)?
+    Amf0CommandView {
+        command_name: name_bytes,
+        kind: CommandKind.from_bytes(name_bytes),
+        transaction_id: tx_val,
+        transaction_id_bits: tx_bits,
+        command_object: cmd_obj,
+        additional_args_raw: payload[pos..payload.len()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete Owned RTMP 1.0 Message Enum, Decoder & Encoder
+// ---------------------------------------------------------------------------
+
+/// All Adobe RTMP 1.0 message payload types.
+pub enum RtmpMessage {
+    SetChunkSize { pub size: u32 }
+    Abort { pub csid: u32 }
+    Acknowledgement { pub sequence_number: u32 }
+    UserControl { pub event: UserControlEvent }
+    WindowAcknowledgementSize { pub size: u32 }
+    SetPeerBandwidth { pub size: u32, pub limit_type: PeerBandwidthLimitType }
+    AudioData { pub data: Vec<u8> }
+    VideoData { pub data: Vec<u8> }
+    Amf0Data { pub values: Vec<Amf0Value> }
+    Amf3Data { pub values: Vec<Amf0Value> }
+    Amf0Command {
+        pub command_name: str
+        pub transaction_id: f64
+        pub command_object: Amf0Value
+        pub additional_arguments: Vec<Amf0Value>
+    }
+    Amf3Command {
+        pub command_name: str
+        pub transaction_id: f64
+        pub command_object: Amf0Value
+        pub additional_arguments: Vec<Amf0Value>
+    }
+    Aggregate { pub data: Vec<u8> }
+    Unknown { pub type_id: u8, pub data: Vec<u8> }
+}
+
+/// Returns the RTMP wire `type_id` byte for an `RtmpMessage`.
+pub fn RtmpMessage.type_id(msg: RtmpMessage) -> u8 {
+    match msg {
+        .SetChunkSize { .. } => MSG_SET_CHUNK_SIZE,
+        .Abort { .. } => MSG_ABORT,
+        .Acknowledgement { .. } => MSG_ACKNOWLEDGEMENT,
+        .UserControl { .. } => MSG_USER_CONTROL,
+        .WindowAcknowledgementSize { .. } => MSG_WINDOW_ACK_SIZE,
+        .SetPeerBandwidth { .. } => MSG_SET_PEER_BANDWIDTH,
+        .AudioData { .. } => MSG_AUDIO,
+        .VideoData { .. } => MSG_VIDEO,
+        .Amf0Data { .. } => MSG_AMF0_DATA,
+        .Amf3Data { .. } => MSG_AMF3_DATA,
+        .Amf0Command { .. } => MSG_AMF0_COMMAND,
+        .Amf3Command { .. } => MSG_AMF3_COMMAND,
+        .Aggregate { .. } => MSG_AGGREGATE,
+        .Unknown { type_id, .. } => type_id,
+    }
+}
+
+priv fn decode_amf_command_body(
+    payload: [u8],
+    lim: Limits,
+    type_id: u8,
+) -> (str, f64, Amf0Value, Vec<Amf0Value>) fails { RtmpError } {
+    let vals: Vec<Amf0Value> = decode_amf0_all_with_limits(payload, lim)?
+    if vals.len() < 3u64 {
+        fail .InvalidMessageFormat { type_id: type_id }
+    }
+    let .Some(cmd_name) = vals[0u64].as_str() else {
+        fail .InvalidMessageFormat { type_id: type_id }
+    }
+    let .Some(tx_id) = vals[1u64].as_number() else {
+        fail .InvalidMessageFormat { type_id: type_id }
+    }
+    let cmd_obj: Amf0Value = vals[2u64].clone_value()
+    let extra: Vec<Amf0Value> = Vec.with_capacity(vals.len() - 3u64)
+    let i: u64 = 3u64
+    while i < vals.len() {
+        extra.push(vals[i].clone_value())
+        i += 1u64
+    }
+    (cmd_name, tx_id, cmd_obj, extra)
+}
+
+/// Decodes a raw RTMP message `(type_id, payload)` into a typed `RtmpMessage`.
+pub fn decode_message(type_id: u8, payload: [u8]) -> RtmpMessage fails { RtmpError } {
+    decode_message_with_limits(type_id, payload, Limits.default())?
+}
+
+/// Decodes a raw RTMP message `(type_id, payload)` enforcing `lim`.
+pub fn decode_message_with_limits(
+    type_id: u8,
+    payload: [u8],
+    lim: Limits,
+) -> RtmpMessage fails { RtmpError } {
+    match type_id {
+        1u8 => .SetChunkSize { size: decode_set_chunk_size(payload)? },
+        2u8 => .Abort { csid: decode_abort(payload)? },
+        3u8 => .Acknowledgement { sequence_number: decode_acknowledgement(payload)? },
+        4u8 => .UserControl { event: decode_user_control(payload)? },
+        5u8 => .WindowAcknowledgementSize { size: decode_window_ack_size(payload)? },
+        6u8 => {
+            let bw: SetPeerBandwidth = decode_set_peer_bandwidth(payload)?
+            .SetPeerBandwidth { size: bw.size, limit_type: bw.limit_type }
+        }
+        8u8 => {
+            let buf: Vec<u8> = Vec.with_capacity(payload.len())
+            vec_push_slice(mut buf, payload)
+            .AudioData { data: move buf }
+        }
+        9u8 => {
+            let buf: Vec<u8> = Vec.with_capacity(payload.len())
+            vec_push_slice(mut buf, payload)
+            .VideoData { data: move buf }
+        }
+        15u8 => {
+            // Real-world Flash clients (and rml_rtmp) send AMF0 data inside type 15,
+            // optionally prefixed by a 0x00 byte; handle cleanly.
+            let body: [u8] = if !payload.is_empty() && payload[0u64] == 0x00u8 && payload.len() >= 2u64 {
+                // Check if leading 0x00 is a valid AMF0 Number (needs >= 9B) vs AMF3 format byte
+                if payload.len() < 9u64 {
+                    payload[1u64..payload.len()]
+                } else {
+                    payload
+                }
+            } else {
+                payload
+            }
+            let vals: Vec<Amf0Value> = decode_amf0_all_with_limits(body, lim)?
+            .Amf3Data { values: move vals }
+        }
+        17u8 => {
+            // Per RTMP 1.0 §7.2.2 & Flash/rml_rtmp: type 17 prefixes a 0x00 format byte before AMF0.
+            let body: [u8] = if !payload.is_empty() && payload[0u64] == 0x00u8 {
+                payload[1u64..payload.len()]
+            } else {
+                payload
+            }
+            let (nm, tx, obj, extra) = decode_amf_command_body(body, lim, MSG_AMF3_COMMAND)?
+            .Amf3Command {
+                command_name: move nm,
+                transaction_id: tx,
+                command_object: move obj,
+                additional_arguments: move extra,
+            }
+        }
+        18u8 => {
+            let vals: Vec<Amf0Value> = decode_amf0_all_with_limits(payload, lim)?
+            .Amf0Data { values: move vals }
+        }
+        20u8 => {
+            let (nm, tx, obj, extra) = decode_amf_command_body(payload, lim, MSG_AMF0_COMMAND)?
+            .Amf0Command {
+                command_name: move nm,
+                transaction_id: tx,
+                command_object: move obj,
+                additional_arguments: move extra,
+            }
+        }
+        22u8 => {
+            // Validate aggregate framing before returning owned bytes.
+            let it: AggregateIter = AggregateIter.new(payload)
+            loop {
+                let .Some(_) = it.next()? else { break }
+            }
+            let buf: Vec<u8> = Vec.with_capacity(payload.len())
+            vec_push_slice(mut buf, payload)
+            .Aggregate { data: move buf }
+        }
+        _ => {
+            let buf: Vec<u8> = Vec.with_capacity(payload.len())
+            vec_push_slice(mut buf, payload)
+            .Unknown { type_id: type_id, data: move buf }
+        }
+    }
+}
+
+/// Encodes an `RtmpMessage` into its canonical wire payload bytes (without chunk headers).
+pub fn encode_message(msg: RtmpMessage) -> Vec<u8> fails { RtmpError } {
+    let out: Vec<u8> = Vec.new()
+    match msg {
+        .SetChunkSize { size } => {
+            if size == 0u32 || size > MAX_CHUNK_SIZE {
+                fail .InvalidChunkSize { size: size }
+            }
+            push_u32_be_vec(mut out, size)
+        }
+        .Abort { csid } => {
+            push_u32_be_vec(mut out, csid)
+        }
+        .Acknowledgement { sequence_number } => {
+            push_u32_be_vec(mut out, sequence_number)
+        }
+        .UserControl { event } => {
+            push_u16_be(mut out, event.event_code())
+            match event {
+                .StreamBegin { stream_id } => push_u32_be_vec(mut out, stream_id),
+                .StreamEof { stream_id } => push_u32_be_vec(mut out, stream_id),
+                .StreamDry { stream_id } => push_u32_be_vec(mut out, stream_id),
+                .SetBufferLength { stream_id, buffer_length_ms } => {
+                    push_u32_be_vec(mut out, stream_id)
+                    push_u32_be_vec(mut out, buffer_length_ms)
+                }
+                .StreamIsRecorded { stream_id } => push_u32_be_vec(mut out, stream_id),
+                .PingRequest { timestamp } => push_u32_be_vec(mut out, timestamp),
+                .PingResponse { timestamp } => push_u32_be_vec(mut out, timestamp),
+                .BufferEmpty { stream_id } => push_u32_be_vec(mut out, stream_id),
+                .BufferReady { stream_id } => push_u32_be_vec(mut out, stream_id),
+            }
+        }
+        .WindowAcknowledgementSize { size } => {
+            push_u32_be_vec(mut out, size)
+        }
+        .SetPeerBandwidth { size, limit_type } => {
+            push_u32_be_vec(mut out, size)
+            out.push(limit_type.to_u8())
+        }
+        .AudioData { data } => {
+            vec_push_slice(mut out, data.view_of())
+        }
+        .VideoData { data } => {
+            vec_push_slice(mut out, data.view_of())
+        }
+        .Amf0Data { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                encode_amf0_value_into(mut out, values[i], 0u8)?
+                i += 1u64
+            }
+        }
+        .Amf3Data { values } => {
+            let i: u64 = 0u64
+            while i < values.len() {
+                encode_amf0_value_into(mut out, values[i], 0u8)?
+                i += 1u64
+            }
+        }
+        .Amf0Command { command_name, transaction_id, command_object, additional_arguments } => {
+            encode_amf0_value_into(mut out, .String { value: command_name.clone() }, 0u8)?
+            encode_amf0_value_into(mut out, .Number { value: transaction_id }, 0u8)?
+            encode_amf0_value_into(mut out, command_object, 0u8)?
+            let i: u64 = 0u64
+            while i < additional_arguments.len() {
+                encode_amf0_value_into(mut out, additional_arguments[i], 0u8)?
+                i += 1u64
+            }
+        }
+        .Amf3Command { command_name, transaction_id, command_object, additional_arguments } => {
+            out.push(0x00u8)
+            encode_amf0_value_into(mut out, .String { value: command_name.clone() }, 0u8)?
+            encode_amf0_value_into(mut out, .Number { value: transaction_id }, 0u8)?
+            encode_amf0_value_into(mut out, command_object, 0u8)?
+            let i: u64 = 0u64
+            while i < additional_arguments.len() {
+                encode_amf0_value_into(mut out, additional_arguments[i], 0u8)?
+                i += 1u64
+            }
+        }
+        .Aggregate { data } => {
+            vec_push_slice(mut out, data.view_of())
+        }
+        .Unknown { data, .. } => {
+            vec_push_slice(mut out, data.view_of())
+        }
+    }
+    out
+}

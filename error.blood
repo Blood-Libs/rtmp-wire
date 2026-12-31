@@ -1,0 +1,558 @@
+/// Zero-allocation error taxonomy (`RtmpError`), anti-DoS parsing limits (`Limits`),
+/// RTMP modular timestamps (`RtmpTimestamp`), checked arithmetic, slice helpers,
+/// and `@derive(Copy)` binary wire `Cursor` for Adobe RTMP 1.0 and AMF0/AMF3.
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Default maximum nesting depth for AMF0/AMF3 containers (anti-DoS).
+pub const MAX_AMF_DEPTH: u8 = 32u8
+
+/// Default RTMP chunk size per Adobe RTMP 1.0 §5.4.1.
+pub const DEFAULT_CHUNK_SIZE: u32 = 128u32
+
+/// Maximum valid RTMP chunk size (31-bit unsigned, high bit must be 0).
+pub const MAX_CHUNK_SIZE: u32 = 0x7FFF_FFFFu32
+
+/// Maximum 24-bit RTMP message length (`16,777,215` bytes).
+pub const MAX_RTMP_MESSAGE_LENGTH: u32 = 0x00FF_FFFFu32
+
+/// Threshold at which RTMP chunk headers emit a 4-byte extended timestamp.
+pub const EXTENDED_TIMESTAMP_MARKER: u32 = 0x00FF_FFFFu32
+
+/// Maximum valid RTMP Chunk Stream ID (`64 + 255 + 255 * 256 = 65599`).
+pub const MAX_CSID: u32 = 65599u32
+
+/// Minimum valid RTMP Chunk Stream ID (0 and 1 are reserved for 2B/3B basic headers).
+pub const MIN_CSID: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// All recoverable parsing, validation, limit, and encoding errors for RTMP 1.0 & AMF0/AMF3.
+@derive(Copy, Eq, Show)
+pub enum RtmpError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Caller-provided output slice was too small for the encoded bytes.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed format or `u64` bounds.
+    IntegerOverflow
+    /// UTF-8 validation failed on an AMF string, object key, or class name.
+    InvalidUtf8
+    /// AMF0/AMF3 container nesting exceeded `Limits.max_amf_depth` (`MAX_AMF_DEPTH = 32`).
+    NestingTooDeep { pub depth: u8, pub limit: u8 }
+    /// AMF0/AMF3 array or object element count exceeded `Limits.max_amf_elements`.
+    TooManyElements { pub count: u64, pub limit: u64 }
+    /// AMF0/AMF3 string or byte-array length exceeded `Limits.max_amf_string_bytes`.
+    StringTooLong { pub length: u64, pub limit: u64 }
+    /// Unknown AMF0 type marker byte.
+    UnknownAmf0Marker { pub marker: u8 }
+    /// Reserved or unsupported AMF0 type marker (e.g., `0x04` MovieClip, `0x0E` RecordSet).
+    ReservedAmf0Marker { pub marker: u8 }
+    /// Unexpected AMF0 ObjectEnd marker (`0x09`) outside an object/ECMA-array terminator.
+    UnexpectedAmf0ObjectEnd
+    /// Empty property name in AMF0 object was not followed by `0x09` ObjectEnd marker.
+    InvalidAmf0ObjectEnd { pub marker: u8 }
+    /// Unknown or unsupported AMF3 type marker byte.
+    UnknownAmf3Marker { pub marker: u8 }
+    /// AMF3 U29 integer out of range (`> 0x1FFF_FFFF`) or malformed.
+    InvalidAmf3U29
+    /// AMF3 string, object, or traits reference index was out of bounds.
+    InvalidAmf3Reference { pub index: u32 }
+    /// AMF3 externalizable object cannot be generically decoded without class schema.
+    ExternalizableAmf3Unsupported
+    /// Handshake C0/S0 protocol version byte was not `3`.
+    InvalidHandshakeVersion { pub version: u8 }
+    /// Handshake C1/S1 simple-mode zero field was non-zero when strict mode was requested.
+    NonZeroHandshakeField { pub value: u32 }
+    /// Handshake C2/S2 echo payload did not match the locally sent C1/S1 random bytes.
+    HandshakeEchoMismatch
+    /// Handshake state machine received input in an invalid stage or after completion.
+    HandshakeInvalidState
+    /// RTMP Chunk Stream ID was outside valid `2..=65599` range.
+    InvalidCsid { pub csid: u32 }
+    /// Fast-path `ChunkFrameIter` encountered a CSID outside its fixed inline slot table (`>= 64`).
+    CsidExceedsFastTable { pub csid: u32 }
+    /// Compressed chunk header (`Fmt 1/2/3`) referenced a CSID with no prior `Fmt 0` header.
+    NoPreviousChunkHeader { pub csid: u32 }
+    /// `SetChunkSize` payload was `0` or exceeded `0x7FFF_FFFF` (high bit set).
+    InvalidChunkSize { pub size: u32 }
+    /// Active CSID count exceeded `Limits.max_csids`.
+    TooManyChunkStreams { pub count: u64, pub limit: u64 }
+    /// RTMP message length exceeded `Limits.max_message_bytes` or `0x00FF_FFFF`.
+    MessageTooLarge { pub length: u64, pub limit: u64 }
+    /// Chunk payload continuation mismatch or inconsistent partial message state.
+    InconsistentChunkContinuation { pub csid: u32 }
+    /// RTMP message payload had invalid length or malformed fields for its `type_id`.
+    InvalidMessageFormat { pub type_id: u8 }
+    /// Unknown `SetPeerBandwidth` limit type byte (must be `0`, `1`, or `2`).
+    InvalidBandwidthLimitType { pub raw: u8 }
+    /// Unknown `UserControlEvent` 16-bit event type.
+    InvalidUserControlEvent { pub event_type: u16 }
+    /// Malformed FLV Audio tag header.
+    InvalidFlvAudioTag
+    /// Malformed FLV Video tag header or Enhanced-RTMP header.
+    InvalidFlvVideoTag
+    /// Malformed `Aggregate (22)` sub-message or mismatched FLV back-pointer.
+    InvalidAggregateMessage
+    /// Unexpected trailing bytes remained after decoding a fixed-layout payload.
+    TrailingBytes { pub remaining: u64 }
+    /// Encoder received invalid arguments (e.g., string > u16 for short string or signed 29-bit overflow).
+    InvalidEncoderInput
+}
+
+// ---------------------------------------------------------------------------
+// Anti-DoS Limits
+// ---------------------------------------------------------------------------
+
+/// Hard protocol caps enforced by RTMP & AMF decoders to prevent memory/CPU exhaustion.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Maximum allowed RTMP message length in bytes (default: 4 MiB; max wire: 16 MiB - 1).
+    pub max_message_bytes: u32
+    /// Maximum simultaneously tracked Chunk Stream IDs in `ChunkDeserializer` (default: 256).
+    pub max_csids: u32
+    /// Maximum AMF0/AMF3 container nesting depth (default: `32`).
+    pub max_amf_depth: u8
+    /// Maximum elements/properties in a single AMF0/AMF3 object or array (default: 16,384).
+    pub max_amf_elements: u32
+    /// Maximum byte length of a single AMF0/AMF3 string or ByteArray (default: 4 MiB).
+    pub max_amf_string_bytes: u32
+    /// Maximum allowed `SetChunkSize` accepted by a decoder (default: 16 MiB).
+    pub max_chunk_size: u32
+}
+
+/// Default balanced limits for production RTMP ingest/playback servers and clients.
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_message_bytes: 4_194_304u32,
+        max_csids: 256u32,
+        max_amf_depth: MAX_AMF_DEPTH,
+        max_amf_elements: 16_384u32,
+        max_amf_string_bytes: 4_194_304u32,
+        max_chunk_size: 16_777_216u32,
+    }
+}
+
+/// Strict defensive limits for untrusted public RTMP ingest edges.
+pub fn Limits.strict() -> Limits {
+    Limits {
+        max_message_bytes: 1_048_576u32,
+        max_csids: 32u32,
+        max_amf_depth: 16u8,
+        max_amf_elements: 1024u32,
+        max_amf_string_bytes: 65_536u32,
+        max_chunk_size: 65_536u32,
+    }
+}
+
+/// Permissive limits up to the full 24-bit RTMP wire message cap.
+pub fn Limits.permissive() -> Limits {
+    Limits {
+        max_message_bytes: MAX_RTMP_MESSAGE_LENGTH,
+        max_csids: 4096u32,
+        max_amf_depth: MAX_AMF_DEPTH,
+        max_amf_elements: 131_072u32,
+        max_amf_string_bytes: MAX_RTMP_MESSAGE_LENGTH,
+        max_chunk_size: MAX_CHUNK_SIZE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RTMP Modular Timestamp (`u32` ms wrapping arithmetic & 2^31 adjacency)
+// ---------------------------------------------------------------------------
+
+/// 32-bit unsigned RTMP timestamp in milliseconds with wrapping arithmetic
+/// and Adobe RTMP 1.0 modular adjacency ordering (`|a - b| <= 2^31 - 1`).
+@derive(Copy, Eq, Show)
+pub struct RtmpTimestamp {
+    pub value: u32
+}
+
+pub fn RtmpTimestamp.new(value: u32) -> RtmpTimestamp {
+    RtmpTimestamp { value: value }
+}
+
+/// Wrapping addition `(self + delta) mod 2^32`.
+@inline(always)
+@overflow(wrap)
+pub fn RtmpTimestamp.add(t: RtmpTimestamp, delta: u32) -> RtmpTimestamp {
+    RtmpTimestamp { value: t.value + delta }
+}
+
+/// Wrapping subtraction `(self - other) mod 2^32`.
+@inline(always)
+@overflow(wrap)
+pub fn RtmpTimestamp.sub(t: RtmpTimestamp, other: u32) -> RtmpTimestamp {
+    RtmpTimestamp { value: t.value - other }
+}
+
+/// Modular RTMP adjacency comparison: two timestamps within `2^31 - 1` ms are compared
+/// directly; across wrap-around the wrapped smaller numeric value is ordered later.
+@inline(always)
+pub fn RtmpTimestamp.cmp_adjacent(a: RtmpTimestamp, b: RtmpTimestamp) -> Ordering {
+    if a.value == b.value {
+        return .Equal
+    }
+    let hi: u32 = if a.value > b.value { a.value } else { b.value }
+    let lo: u32 = if a.value > b.value { b.value } else { a.value }
+    let diff: u32 = hi - lo
+    if diff <= 0x7FFF_FFFFu32 {
+        if a.value < b.value { .Less } else { .Greater }
+    } else {
+        if a.value < b.value { .Greater } else { .Less }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Low-Level Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { RtmpError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { RtmpError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Byte-for-byte slice equality (zero-alloc).
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Byte-for-byte comparison between a `[u8]` slice and a `str` (zero-alloc).
+@inline(always)
+pub fn slice_eq_str(a: [u8], s: str) -> bool {
+    let n: u64 = a.len()
+    if n != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates UTF-8 in place with zero heap allocations.
+@inline(always)
+pub fn validate_utf8_bytes(data: [u8]) fails { RtmpError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed => fail .InvalidUtf8,
+    }
+}
+
+/// Converts a UTF-8 byte slice to an owned `str`, mapping malformed UTF-8 to `RtmpError.InvalidUtf8`.
+pub fn bytes_to_str(data: [u8]) -> str fails { RtmpError } {
+    std.bytes.to_str(data) catch {
+        std.Malformed => fail .InvalidUtf8,
+    }
+}
+
+/// Copies `src` into `dst[at..at + src.len()]`.
+@inline(always)
+pub fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Copies UTF-8 bytes of `s` into `dst[at..at + s.len()]`.
+@inline(always)
+pub fn slice_copy_str(mut dst: [u8], at: u64, s: str) {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        dst[at + i] = s.byte(i)
+        i += 1u64
+    }
+}
+
+/// Appends a `str`'s raw UTF-8 bytes to a `Vec<u8>`.
+@inline(always)
+pub fn vec_push_str(mut dst: Vec<u8>, s: str) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+/// Appends a `[u8]` slice to a `Vec<u8>`.
+@inline(always)
+pub fn vec_push_slice(mut dst: Vec<u8>, src: [u8]) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v >> 8u16).to_u8()
+    dst[at + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn store_u24_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = (v & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56u64) & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 6u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 7u64] = (v & 0xFFu64).to_u8()
+}
+
+@inline(always)
+pub fn load_u16_be(src: [u8], at: u64) -> u16 {
+    (src[at].to_u16() << 8u16) | src[at + 1u64].to_u16()
+}
+
+@inline(always)
+pub fn load_u24_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 16u32) | (src[at + 1u64].to_u32() << 8u32) | src[at + 2u64].to_u32()
+}
+
+@inline(always)
+pub fn load_i24_be(src: [u8], at: u64) -> i32 {
+    let u: u32 = load_u24_be(src, at)
+    if (u & 0x0080_0000u32) != 0u32 {
+        (u | 0xFF00_0000u32).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+@inline(always)
+pub fn load_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24u32)
+        | (src[at + 1u64].to_u32() << 16u32)
+        | (src[at + 2u64].to_u32() << 8u32)
+        | src[at + 3u64].to_u32()
+}
+
+@inline(always)
+pub fn load_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+pub fn load_u64_be(src: [u8], at: u64) -> u64 {
+    (src[at].to_u64() << 56u64)
+        | (src[at + 1u64].to_u64() << 48u64)
+        | (src[at + 2u64].to_u64() << 40u64)
+        | (src[at + 3u64].to_u64() << 32u64)
+        | (src[at + 4u64].to_u64() << 24u64)
+        | (src[at + 5u64].to_u64() << 16u64)
+        | (src[at + 6u64].to_u64() << 8u64)
+        | src[at + 7u64].to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Binary Wire Cursor
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` cursor over an immutable `[u8]` slice.
+@derive(Copy)
+pub struct Cursor {
+    pub data: [u8]
+    pub pos: u64
+}
+
+pub fn Cursor.new(data: [u8]) -> Cursor {
+    Cursor { data: data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn Cursor.remaining(c: Cursor) -> u64 {
+    c.data.len() - c.pos
+}
+
+@inline(always)
+pub fn Cursor.is_empty(c: Cursor) -> bool {
+    c.pos >= c.data.len()
+}
+
+@inline(always)
+pub fn Cursor.rest(c: Cursor) -> [u8] {
+    c.data[c.pos..c.data.len()]
+}
+
+@inline(always)
+pub fn Cursor.peek_u8(c: Cursor) -> u8 fails { RtmpError } {
+    if c.pos >= c.data.len() {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    c.data[c.pos]
+}
+
+@inline(always)
+pub fn Cursor.read_u8(mut c: Cursor) -> u8 fails { RtmpError } {
+    if c.pos >= c.data.len() {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let b: u8 = c.data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+@inline(always)
+pub fn Cursor.read_u16_be(mut c: Cursor) -> u16 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 2u64 {
+        fail .Truncated { needed: 2u64, available: rem }
+    }
+    let v: u16 = load_u16_be(c.data, c.pos)
+    c.pos += 2u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_i16_be(mut c: Cursor) -> i16 fails { RtmpError } {
+    c.read_u16_be()?.to_i16()
+}
+
+@inline(always)
+pub fn Cursor.read_u24_be(mut c: Cursor) -> u32 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 3u64 {
+        fail .Truncated { needed: 3u64, available: rem }
+    }
+    let v: u32 = load_u24_be(c.data, c.pos)
+    c.pos += 3u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_i24_be(mut c: Cursor) -> i32 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 3u64 {
+        fail .Truncated { needed: 3u64, available: rem }
+    }
+    let v: i32 = load_i24_be(c.data, c.pos)
+    c.pos += 3u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_u32_be(mut c: Cursor) -> u32 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let v: u32 = load_u32_be(c.data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_u32_le(mut c: Cursor) -> u32 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let v: u32 = load_u32_le(c.data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_u64_be(mut c: Cursor) -> u64 fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < 8u64 {
+        fail .Truncated { needed: 8u64, available: rem }
+    }
+    let v: u64 = load_u64_be(c.data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+@inline(always)
+pub fn Cursor.read_f64_be(mut c: Cursor) -> f64 fails { RtmpError } {
+    std.f64.from_bits(c.read_u64_be()?)
+}
+
+@inline(always)
+pub fn Cursor.read_bytes(mut c: Cursor, len: u64) -> [u8] fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < len {
+        fail .Truncated { needed: len, available: rem }
+    }
+    let start: u64 = c.pos
+    c.pos += len
+    c.data[start..c.pos]
+}
+
+@inline(always)
+pub fn Cursor.skip(mut c: Cursor, len: u64) fails { RtmpError } {
+    let rem: u64 = c.remaining()
+    if rem < len {
+        fail .Truncated { needed: len, available: rem }
+    }
+    c.pos += len
+}

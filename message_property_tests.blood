@@ -1,0 +1,529 @@
+/// Comprehensive BIR VM tests for all RTMP 1.0 Message types (Control, UserControl,
+/// FLV Audio/Video & Enhanced-RTMP FourCC headers, AMF0/AMF3 Commands & Data,
+/// Aggregate zero-alloc iterator), full-session `@budget(max_heap_allocs: 0)` proofs,
+/// `std.Tape` property round-trips, and zero-trap fuzzing.
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// Message Codec Tests
+// ---------------------------------------------------------------------------
+
+test "message_all_protocol_control_roundtrip" {
+    let m1: RtmpMessage = .SetChunkSize { size: 4096u32 }
+    let w1: Vec<u8> = encode_message(m1)?
+    assert decode_message(MSG_SET_CHUNK_SIZE, w1.view_of())? is .SetChunkSize { size: 4096u32 }
+
+    let m2: RtmpMessage = .Abort { csid: 4u32 }
+    let w2: Vec<u8> = encode_message(m2)?
+    assert decode_message(MSG_ABORT, w2.view_of())? is .Abort { csid: 4u32 }
+
+    let m3: RtmpMessage = .Acknowledgement { sequence_number: 1_048_576u32 }
+    let w3: Vec<u8> = encode_message(m3)?
+    assert decode_message(MSG_ACKNOWLEDGEMENT, w3.view_of())? is .Acknowledgement { sequence_number: 1_048_576u32 }
+
+    let m5: RtmpMessage = .WindowAcknowledgementSize { size: 2_500_000u32 }
+    let w5: Vec<u8> = encode_message(m5)?
+    assert decode_message(MSG_WINDOW_ACK_SIZE, w5.view_of())? is .WindowAcknowledgementSize { size: 2_500_000u32 }
+
+    let lts: [PeerBandwidthLimitType; 3] = [.Hard, .Soft, .Dynamic]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let m6: RtmpMessage = .SetPeerBandwidth { size: 2_500_000u32, limit_type: lts[i] }
+        let w6: Vec<u8> = encode_message(m6)?
+        match decode_message(MSG_SET_PEER_BANDWIDTH, w6.view_of())? {
+            .SetPeerBandwidth { size, limit_type } => {
+                assert size == 2_500_000u32 && limit_type == lts[i]
+            }
+            _ => assert false,
+        }
+        i += 1u64
+    }
+
+    let bad_bw: [u8; 5] = [0u8, 0u8, 1u8, 0u8, 9u8]
+    assert (try decode_set_peer_bandwidth(bad_bw)) is .Err(.InvalidBandwidthLimitType { raw: 9u8 })
+}
+
+test "message_all_user_control_events_roundtrip" {
+    let events: [UserControlEvent; 9] = [
+        .StreamBegin { stream_id: 1u32 },
+        .StreamEof { stream_id: 2u32 },
+        .StreamDry { stream_id: 3u32 },
+        .SetBufferLength { stream_id: 4u32, buffer_length_ms: 3000u32 },
+        .StreamIsRecorded { stream_id: 5u32 },
+        .PingRequest { timestamp: 123456u32 },
+        .PingResponse { timestamp: 123456u32 },
+        .BufferEmpty { stream_id: 6u32 },
+        .BufferReady { stream_id: 7u32 },
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let w: Vec<u8> = encode_message(.UserControl { event: events[i] })?
+        match decode_message(MSG_USER_CONTROL, w.view_of())? {
+            .UserControl { event } => assert event == events[i],
+            _ => assert false,
+        }
+        i += 1u64
+    }
+
+    let bad_ev: [u8; 6] = [0x00u8, 0x63u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_user_control(bad_ev)) is .Err(.InvalidUserControlEvent { event_type: 99u16 })
+
+    // Truncated SetBufferLength (needs 10B, got 6B)
+    let short_buf: [u8; 6] = [0x00u8, 0x03u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_user_control(short_buf)) is .Err(.Truncated { needed: 10u64, available: 6u64 })
+}
+
+test "message_flv_audio_and_enhanced_rtmp_headers" {
+    // AAC SequenceHeader: 0xAF = (10 << 4) | (3 << 2) | (1 << 1) | 1 (44.1kHz 16-bit stereo)
+    let aac_seq: [u8; 4] = [0xAFu8, 0x00u8, 0x12u8, 0x10u8]
+    let ha: FlvAudioHeader = parse_flv_audio_header(aac_seq)?
+    assert ha.codec == .Aac && ha.sample_rate_hz == 44100u32 && ha.is_16bit && ha.is_stereo
+    assert ha.aac_packet_type == .Some(.SequenceHeader) && !ha.is_enhanced && ha.payload_offset == 2u64
+
+    // AAC Raw frame
+    let aac_raw: [u8; 5] = [0xAFu8, 0x01u8, 0x21u8, 0x10u8, 0x05u8]
+    let hr: FlvAudioHeader = parse_flv_audio_header(aac_raw)?
+    assert hr.aac_packet_type == .Some(.Raw)
+
+    // MP3 22kHz 8-bit mono: (2 << 4) | (2 << 2) | 0 | 0 = 0x28
+    let mp3: [u8; 3] = [0x28u8, 0xFFu8, 0xFBu8]
+    let hm: FlvAudioHeader = parse_flv_audio_header(mp3)?
+    assert hm.codec == .Mp3 && hm.sample_rate_hz == 22050u32 && !hm.is_16bit && !hm.is_stereo && hm.payload_offset == 1u64
+
+    // Enhanced-RTMP Opus CodedFrames: (9 << 4 | 1 = 0x91) + "Opus"
+    let ex_opus: [u8; 7] = [0x91u8, 0x4Fu8, 0x70u8, 0x75u8, 0x73u8, 0xAAu8, 0xBBu8]
+    let ho: FlvAudioHeader = parse_flv_audio_header(ex_opus)?
+    assert ho.is_enhanced && ho.codec == .ExHeader && ho.fourcc == FOURCC_OPUS
+    assert ho.ex_packet_type == .Some(.CodedFrames) && ho.payload_offset == 5u64
+
+    assert (try parse_flv_audio_header([])) is .Err(.InvalidFlvAudioTag)
+}
+
+test "message_flv_video_avc_and_enhanced_rtmp_fourcc" {
+    // Legacy AVC KeyFrame SequenceHeader: 0x17, 0x00, CTS=0
+    let avc_seq: [u8; 7] = [0x17u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x64u8]
+    let v1: FlvVideoHeader = parse_flv_video_header(avc_seq)?
+    assert !v1.is_enhanced && v1.frame_type == .KeyFrame && v1.codec == .Avc
+    assert v1.avc_packet_type == .Some(.SequenceHeader) && v1.composition_time_ms == 0i32 && v1.payload_offset == 5u64
+
+    // Legacy AVC InterFrame NALU with negative 24-bit composition time (-33 = 0xFFFFDF)
+    let avc_inter: [u8; 8] = [0x27u8, 0x01u8, 0xFFu8, 0xFFu8, 0xDFu8, 0x00u8, 0x00u8, 0x01u8]
+    let v2: FlvVideoHeader = parse_flv_video_header(avc_inter)?
+    assert v2.frame_type == .InterFrame && v2.avc_packet_type == .Some(.Nalu)
+    assert v2.composition_time_ms == -33i32
+
+    // Enhanced-RTMP HEVC CodedFrames with positive CTS (+66 = 0x000042):
+    // b0 = 0x80 | (1 << 4) | 1 = 0x91 ("hvc1" = 0x68 0x76 0x63 0x31)
+    let ex_hevc: [u8; 10] = [0x91u8, 0x68u8, 0x76u8, 0x63u8, 0x31u8, 0x00u8, 0x00u8, 0x42u8, 0xAAu8, 0xBBu8]
+    let v3: FlvVideoHeader = parse_flv_video_header(ex_hevc)?
+    assert v3.is_enhanced && v3.frame_type == .KeyFrame && v3.codec == .EnhancedFourCc
+    assert v3.fourcc == FOURCC_HVC1 && v3.ex_packet_type == .Some(.CodedFrames)
+    assert v3.composition_time_ms == 66i32 && v3.payload_offset == 8u64
+
+    // Enhanced-RTMP AV1 CodedFramesX (no CTS): b0 = 0x80 | (2 << 4) | 3 = 0xA3 ("av01")
+    let ex_av1: [u8; 7] = [0xA3u8, 0x61u8, 0x76u8, 0x30u8, 0x31u8, 0x12u8, 0x34u8]
+    let v4: FlvVideoHeader = parse_flv_video_header(ex_av1)?
+    assert v4.is_enhanced && v4.frame_type == .InterFrame && v4.fourcc == FOURCC_AV01
+    assert v4.ex_packet_type == .Some(.CodedFramesX) && v4.payload_offset == 5u64
+}
+
+test "message_amf0_amf3_commands_and_metadata" {
+    let connect_cmd: RtmpMessage = .Amf0Command {
+        command_name: "connect",
+        transaction_id: 1.0,
+        command_object: .Object {
+            properties: [
+                Amf0Property { name: "app", value: .String { value: "live" } },
+                Amf0Property { name: "type", value: .String { value: "nonprivate" } },
+                Amf0Property { name: "flashVer", value: .String { value: "FMLE/3.0" } },
+            ],
+        },
+        additional_arguments: [],
+    }
+    let w_conn: Vec<u8> = encode_message(connect_cmd)?
+    match decode_message(MSG_AMF0_COMMAND, w_conn.view_of())? {
+        .Amf0Command { command_name, transaction_id, command_object, .. } => {
+            assert command_name == "connect" && transaction_id == 1.0
+            assert command_object.get_property("app") is .Some(.String { value: "live" })
+        }
+        _ => assert false,
+    }
+
+    // Zero-alloc command view parity
+    let cv: Amf0CommandView = parse_amf0_command_view(w_conn.view_of(), Limits.default())?
+    assert cv.kind == .Connect && cv.transaction_id == 1.0
+    assert slice_eq_str(cv.command_name, "connect")
+
+    // CommandKind classifier across all standard RTMP commands
+    let names: [str; 12] = [
+        "connect", "releaseStream", "FCPublish", "createStream", "publish",
+        "play", "_result", "_error", "onStatus", "deleteStream", "FCUnpublish", "closeStream",
+    ]
+    let kinds: [CommandKind; 12] = [
+        .Connect, .ReleaseStream, .FcPublish, .CreateStream, .Publish,
+        .Play, .Result, .Error, .OnStatus, .DeleteStream, .FcUnpublish, .CloseStream,
+    ]
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let nb: Vec<u8> = std.bytes.of_str(names[k])
+        assert CommandKind.from_bytes(nb.view_of()) == kinds[k]
+        k += 1u64
+    }
+
+    // Type 17 Amf3Command with leading 0x00 format byte
+    let amf3_cmd: RtmpMessage = .Amf3Command {
+        command_name: "publish",
+        transaction_id: 4.0,
+        command_object: .Null,
+        additional_arguments: [.String { value: "stream_key_1" }, .String { value: "live" }],
+    }
+    let w17: Vec<u8> = encode_message(amf3_cmd)?
+    assert w17[0u64] == 0x00u8
+    match decode_message(MSG_AMF3_COMMAND, w17.view_of())? {
+        .Amf3Command { command_name, transaction_id, additional_arguments, .. } => {
+            assert command_name == "publish" && transaction_id == 4.0 && additional_arguments.len() == 2u64
+        }
+        _ => assert false,
+    }
+
+    // @setDataFrame / onMetaData (type 18)
+    let meta_msg: RtmpMessage = .Amf0Data {
+        values: [
+            .String { value: "@setDataFrame" },
+            .String { value: "onMetaData" },
+            .EcmaArray {
+                associative_count: 2u32,
+                properties: [
+                    Amf0Property { name: "videodatarate", value: .Number { value: 6000.0 } },
+                    Amf0Property { name: "framerate", value: .Number { value: 60.0 } },
+                ],
+            },
+        ],
+    }
+    let w18: Vec<u8> = encode_message(meta_msg)?
+    match decode_message(MSG_AMF0_DATA, w18.view_of())? {
+        .Amf0Data { values } => {
+            assert values.len() == 3u64
+            assert values[0u64].as_str() == .Some("@setDataFrame")
+            assert values[1u64].as_str() == .Some("onMetaData")
+        }
+        _ => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_aggregate_walk(payload: [u8]) -> (u64, u64) fails { RtmpError } {
+    let it: AggregateIter = AggregateIter.new(payload)
+    let count: u64 = 0u64
+    let ts_sum: u64 = 0u64
+    loop {
+        let .Some(sub) = it.next()? else { break }
+        count += 1u64
+        ts_sum = ts_sum + sub.timestamp.to_u64() + sub.data.len()
+    }
+    (count, ts_sum)
+}
+
+test "message_aggregate_zero_alloc_iter" {
+    let agg: Vec<u8> = Vec.new()
+    // Sub 1: Audio at timestamp 0x0200_1234 (exercises upper 8-bit extended timestamp!)
+    push_aggregate_submessage(mut agg, MSG_AUDIO, 0x0200_1234u32, 1u32, [0xAFu8, 0x01u8, 0xAAu8, 0xBBu8])?
+    // Sub 2: Video at timestamp 0x0200_1255
+    push_aggregate_submessage(mut agg, MSG_VIDEO, 0x0200_1255u32, 1u32, [0x17u8, 0x01u8, 0u8, 0u8, 0u8, 0x65u8])?
+
+    let (cnt, sum) = zero_alloc_aggregate_walk(agg.view_of())?
+    assert cnt == 2u64
+    assert sum == (0x0200_1234u64 + 4u64 + 0x0200_1255u64 + 6u64)
+
+    // Corrupt back-pointer must fail InvalidAggregateMessage
+    let bad: Vec<u8> = Vec.new()
+    vec_push_slice(mut bad, agg.view_of())
+    let last_idx: u64 = bad.len() - 1u64
+    bad[last_idx] = bad[last_idx] ^ 0x01u8
+    assert (try decode_message(MSG_AGGREGATE, bad.view_of())) is .Err(.InvalidAggregateMessage)
+}
+
+// ---------------------------------------------------------------------------
+// Full-Session Zero-Allocation `@budget(max_heap_allocs: 0)` Proof
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_session_walk(stream: [u8]) -> u64 fails { RtmpError } {
+    let lim: Limits = Limits.default()
+    let it: ChunkFrameIter = ChunkFrameIter.with_limits(stream, lim)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ch) = it.next()? else { break }
+        acc = acc + ch.type_id.to_u64() + ch.timestamp.to_u64() + ch.payload.len()
+        if ch.type_id == MSG_SET_CHUNK_SIZE && ch.is_single_chunk {
+            let sz: u32 = decode_set_chunk_size(ch.payload)?
+            it.set_max_chunk_size(sz)?
+            acc = acc + sz.to_u64()
+        } else if ch.type_id == MSG_WINDOW_ACK_SIZE && ch.is_single_chunk {
+            acc = acc + decode_window_ack_size(ch.payload)?.to_u64()
+        } else if ch.type_id == MSG_SET_PEER_BANDWIDTH && ch.is_single_chunk {
+            let bw: SetPeerBandwidth = decode_set_peer_bandwidth(ch.payload)?
+            acc = acc + bw.size.to_u64()
+        } else if ch.type_id == MSG_USER_CONTROL && ch.is_single_chunk {
+            let ev: UserControlEvent = decode_user_control(ch.payload)?
+            acc = acc + ev.event_code().to_u64()
+        } else if ch.type_id == MSG_AMF0_COMMAND && ch.is_single_chunk {
+            let cmd: Amf0CommandView = parse_amf0_command_view(ch.payload, lim)?
+            acc = acc + cmd.command_name.len() + cmd.transaction_id_bits
+        } else if ch.type_id == MSG_AMF0_DATA && ch.is_single_chunk {
+            let ac: Amf0Cursor = Amf0Cursor.with_limits(ch.payload, lim)
+            loop {
+                let .Some(_) = ac.next()? else { break }
+                acc = acc + 1u64
+            }
+        } else if ch.type_id == MSG_VIDEO && ch.is_first_chunk {
+            let vh: FlvVideoHeader = parse_flv_video_header(ch.payload)?
+            acc = acc + vh.payload_offset
+        } else if ch.type_id == MSG_AUDIO && ch.is_first_chunk {
+            let ah: FlvAudioHeader = parse_flv_audio_header(ch.payload)?
+            acc = acc + ah.payload_offset
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_rtmp_session_pipeline" {
+    let ser: ChunkSerializer = ChunkSerializer.new()
+    let stream: Vec<u8> = Vec.new()
+
+    let scs: Vec<u8> = ser.set_max_chunk_size(4096u32, 0u32)?
+    vec_push_slice(mut stream, scs.view_of())
+
+    let win: Vec<u8> = encode_message(.WindowAcknowledgementSize { size: 2_500_000u32 })?
+    ser.serialize_on_csid_into(mut stream, 2u32, MSG_WINDOW_ACK_SIZE, 0u32, 0u32, win.view_of(), false)?
+
+    let bw: Vec<u8> = encode_message(.SetPeerBandwidth { size: 2_500_000u32, limit_type: .Dynamic })?
+    ser.serialize_on_csid_into(mut stream, 2u32, MSG_SET_PEER_BANDWIDTH, 0u32, 0u32, bw.view_of(), false)?
+
+    let uc: Vec<u8> = encode_message(.UserControl { event: .StreamBegin { stream_id: 1u32 } })?
+    ser.serialize_on_csid_into(mut stream, 2u32, MSG_USER_CONTROL, 0u32, 0u32, uc.view_of(), false)?
+
+    let conn: Vec<u8> = encode_message(.Amf0Command {
+        command_name: "connect",
+        transaction_id: 1.0,
+        command_object: .Object {
+            properties: [Amf0Property { name: "app", value: .String { value: "live" } }],
+        },
+        additional_arguments: [],
+    })?
+    ser.serialize_on_csid_into(mut stream, 3u32, MSG_AMF0_COMMAND, 0u32, 0u32, conn.view_of(), false)?
+
+    let meta: Vec<u8> = encode_message(.Amf0Data {
+        values: [.String { value: "@setDataFrame" }, .String { value: "onMetaData" }, .Object { properties: [] }],
+    })?
+    ser.serialize_on_csid_into(mut stream, 3u32, MSG_AMF0_DATA, 0u32, 1u32, meta.view_of(), false)?
+
+    // Multi-chunk 5000B keyframe (4096 + 904)
+    let kf: Vec<u8> = Vec.filled(5000u64, 0x33u8)
+    kf[0u64] = 0x17u8; kf[1u64] = 0x01u8; kf[2u64] = 0u8; kf[3u64] = 0u8; kf[4u64] = 0u8
+    ser.serialize_on_csid_into(mut stream, 4u32, MSG_VIDEO, 33u32, 1u32, kf.view_of(), false)?
+
+    // Audio frame
+    let af: [u8; 8] = [0xAFu8, 0x01u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    ser.serialize_on_csid_into(mut stream, 5u32, MSG_AUDIO, 23u32, 1u32, af, false)?
+
+    let acc: u64 = zero_alloc_full_session_walk(stream.view_of())?
+    assert acc != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Property Tests (`std.Tape`) & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn gen_amf0_from_tape(mut tape: std.Tape, depth: u8) -> Amf0Value {
+    let kind: u64 = tape.pick(if depth >= 3u8 { 7u64 } else { 10u64 })
+    match kind {
+        0u64 => .Number { value: tape.pick(100_000u64).to_f64() - 5000.5 },
+        1u64 => .Boolean { value: tape.pick(2u64) == 1u64 },
+        2u64 => .String { value: "s_${tape.pick(1_000_000u64)}" },
+        3u64 => .Null,
+        4u64 => .Undefined,
+        5u64 => .Date { millis: tape.pick(1_000_000u64).to_f64(), timezone: -180i16 },
+        6u64 => .Unsupported,
+        7u64 => {
+            let n: u64 = tape.pick(4u64)
+            let props: Vec<Amf0Property> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let v: Amf0Value = gen_amf0_from_tape(mut tape, depth + 1u8)
+                props.push(Amf0Property { name: "k${i}_${tape.pick(256u64)}", value: move v })
+                i += 1u64
+            }
+            .Object { properties: move props }
+        }
+        8u64 => {
+            let n: u64 = tape.pick(4u64)
+            let elems: Vec<Amf0Value> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let v: Amf0Value = gen_amf0_from_tape(mut tape, depth + 1u8)
+                elems.push(move v)
+                i += 1u64
+            }
+            .StrictArray { values: move elems }
+        }
+        _ => {
+            let n: u64 = tape.pick(3u64)
+            let props: Vec<Amf0Property> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let v: Amf0Value = gen_amf0_from_tape(mut tape, depth + 1u8)
+                props.push(Amf0Property { name: "e${i}", value: move v })
+                i += 1u64
+            }
+            .EcmaArray { associative_count: n.to_u32(), properties: move props }
+        }
+    }
+}
+
+test "property_tape_amf0_and_amf3_roundtrip" (seed: u64, mut tape: std.Tape) {
+    let n_vals: u64 = tape.pick(6u64) + 1u64
+    let vals: Vec<Amf0Value> = Vec.with_capacity(n_vals)
+    let i: u64 = 0u64
+    while i < n_vals {
+        vals.push(gen_amf0_from_tape(mut tape, 0u8))
+        i += 1u64
+    }
+    let wire: Vec<u8> = encode_amf0(vals)?
+    let dec: Vec<Amf0Value> = decode_amf0_all(wire.view_of())?
+    assert dec.len() == vals.len()
+    let j: u64 = 0u64
+    while j < vals.len() {
+        assert vals[j].eq_value(dec[j])
+        j += 1u64
+    }
+
+    // AMF3 round-trip per seed
+    let signed_i29: i32 = tape.pick(2_000_000u64).to_i32() - 1_000_000i32
+    let v3: Amf3Value = .Array {
+        associative: [Amf3Property { name: "seed", value: .Integer { value: (seed & 0x0FFF_FFFFu64).to_i32() } }],
+        dense: [
+            .Integer { value: signed_i29 },
+            .Double { value: tape.pick(65536u64).to_f64() * 0.25 },
+            .String { value: "tok_${tape.pick(3u64)}" },
+            .String { value: "tok_${tape.pick(3u64)}" },
+            .ByteArray { data: [tape.pick(256u64).to_u8(), tape.pick(256u64).to_u8(), tape.pick(256u64).to_u8()] },
+        ],
+    }
+    let w3: Vec<u8> = encode_amf3_value(v3)?
+    let d3: Amf3Value = decode_amf3_value(w3.view_of())?
+    assert v3.eq_value(d3)
+}
+
+test "property_tape_chunk_stream_roundtrip" (seed: u64, mut tape: std.Tape) {
+    let chunk_sz: u32 = (tape.pick(4u64).to_u32() + 1u32) * 32u32
+    let ser: ChunkSerializer = ChunkSerializer.with_chunk_size(chunk_sz)?
+    let stream: Vec<u8> = Vec.new()
+    let expected_lens: Vec<u32> = Vec.new()
+    let expected_ts: Vec<u32> = Vec.new()
+    let expected_types: Vec<u8> = Vec.new()
+
+    let base_ts: u32 = if (seed & 1u64) == 0u64 { 0x0100_0000u32 } else { 100u32 }
+    let ts_c4: u32 = base_ts
+    let ts_c5: u32 = base_ts
+    let m: u64 = 0u64
+    while m < 16u64 {
+        let is_vid: bool = tape.pick(2u64) == 0u64
+        let csid: u32 = if is_vid { 4u32 } else { 5u32 }
+        let tid: u8 = if is_vid { MSG_VIDEO } else { MSG_AUDIO }
+        let delta: u32 = tape.pick(3u64).to_u32() * 16u32 + 17u32
+        let ts: u32 = if is_vid {
+            ts_c4 = ts_c4 + delta
+            ts_c4
+        } else {
+            ts_c5 = ts_c5 + delta
+            ts_c5
+        }
+        let plen: u64 = tape.pick(96u64) + 1u64
+        let pay: Vec<u8> = Vec.with_capacity(plen)
+        let bi: u64 = 0u64
+        while bi < plen {
+            pay.push(tape.pick(256u64).to_u8())
+            bi += 1u64
+        }
+        ser.serialize_on_csid_into(mut stream, csid, tid, ts, 1u32, pay.view_of(), false)?
+        expected_lens.push(plen.to_u32())
+        expected_ts.push(ts)
+        expected_types.push(tid)
+        m += 1u64
+    }
+
+    // Verify full ChunkDeserializer
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    des.set_max_chunk_size(chunk_sz)?
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        let .Some(msg) = des.read_next_message(stream.view_of(), mut pos)? else {
+            assert false
+            return
+        }
+        assert msg.payload.len() == expected_lens[idx].to_u64()
+        assert msg.timestamp == expected_ts[idx]
+        assert msg.type_id == expected_types[idx]
+        idx += 1u64
+    }
+    assert pos == stream.len()
+
+    // Verify zero-alloc ChunkFrameIter matches message counts & byte totals
+    let fit: ChunkFrameIter = ChunkFrameIter.new(stream.view_of())
+    fit.set_max_chunk_size(chunk_sz)?
+    let completed: u64 = 0u64
+    loop {
+        let .Some(ch) = fit.next()? else { break }
+        if ch.is_last_chunk {
+            assert ch.message_length == expected_lens[completed]
+            assert ch.timestamp == expected_ts[completed]
+            completed += 1u64
+        }
+    }
+    assert completed == 16u64
+}
+
+test "fuzz_zero_traps_arbitrary_bytes" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let lim: Limits = Limits.strict()
+    let n: u64 = tape.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(tape.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = buf.view_of()
+
+    // Exercise every single parser on arbitrary bytes — zero traps permitted!
+    let _ = try decode_amf0_all_with_limits(sl, lim)
+    let _ = try decode_amf3_value_with_limits(sl, lim)
+    let p0: u64 = 0u64
+    let _ = try parse_amf0_view_at(sl, mut p0, lim, 0u8)
+    let _ = try parse_c0_c1(sl, false)
+    let _ = try parse_s0_s1_s2(sl, false)
+    let _ = try parse_flv_audio_header(sl)
+    let _ = try parse_flv_video_header(sl)
+    let _ = try parse_amf0_command_view(sl, lim)
+    let ait: AggregateIter = AggregateIter.new(sl)
+    let _ = try ait.next()
+
+    let des: ChunkDeserializer = ChunkDeserializer.with_limits(lim)
+    let pos: u64 = 0u64
+    let _ = try des.read_next_message(sl, mut pos)
+
+    let fit: ChunkFrameIter = ChunkFrameIter.with_limits(sl, lim)
+    let _ = try fit.next()
+
+    let tids: [u8; 11] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 8u8, 9u8, 17u8, 20u8, 22u8]
+    let ti: u64 = 0u64
+    while ti < 11u64 {
+        let _ = try decode_message_with_limits(tids[ti], sl, lim)
+        ti += 1u64
+    }
+    assert pos <= sl.len() && fit.pos <= sl.len()
+}

@@ -1,0 +1,442 @@
+/// Comprehensive BIR VM unit & zero-allocation tests for RTMP 1.0 Handshake
+/// (C0/C1/C2/S0/S1/S2, simple state machine) and RTMP Chunk Stream Muxer/Demuxer
+/// (1/2/3B CSIDs, Fmt 0/1/2/3, extended timestamps, SetChunkSize, multi-CSID
+/// interleaving, Abort, incremental streaming, anti-DoS, and zero-alloc ChunkFrameIter).
+namespace rtmp_wire
+
+// ---------------------------------------------------------------------------
+// Handshake Tests
+// ---------------------------------------------------------------------------
+
+test "handshake_c0_c1_c2_s0_s1_s2_parsers_and_encoders" {
+    let c0_c1: Vec<u8> = build_simple_c0_c1(12345u32, 0x1122_3344_5566_7788u64)
+    assert c0_c1.len() == HANDSHAKE_C0_C1_SIZE
+    let parsed: HandshakeC0C1View = parse_c0_c1(c0_c1.view_of(), true)?
+    assert parsed.c0.version == RTMP_VERSION
+    assert parsed.c1.timestamp == 12345u32
+    assert parsed.c1.zero_or_version == 0u32
+    assert parsed.c1.random.len() == HANDSHAKE_RANDOM_SIZE
+
+    // Build S2 echoing C1 and validate echo
+    let s2: Vec<u8> = build_simple_p2(parsed.c1, 12399u32)
+    let parsed_s2: HandshakeC2S2View = parse_c2_s2(s2.view_of())?
+    assert parsed_s2.time == 12345u32
+    assert parsed_s2.time2 == 12399u32
+    validate_c2_s2_echo(parsed.c1, parsed_s2)?
+
+    // Mutate one echo byte -> must fail HandshakeEchoMismatch
+    let bad_s2: Vec<u8> = Vec.new()
+    vec_push_slice(mut bad_s2, s2.view_of())
+    bad_s2[500u64] = bad_s2[500u64] ^ 0xFFu8
+    let parsed_bad_s2: HandshakeC2S2View = parse_c2_s2(bad_s2.view_of())?
+    assert (try validate_c2_s2_echo(parsed.c1, parsed_bad_s2)) is .Err(.HandshakeEchoMismatch)
+
+    // Invalid C0 version
+    let bad_ver: [u8; 1] = [6u8]
+    assert (try parse_c0_s0(bad_ver)) is .Err(.InvalidHandshakeVersion { version: 6u8 })
+
+    // Strict zero field check vs lenient FP9 version
+    let fp9: Vec<u8> = Vec.filled(HANDSHAKE_PACKET_SIZE, 0u8)
+    let fp9_sl: [u8] = fp9.items.slice_mut(0u64, HANDSHAKE_PACKET_SIZE)
+    let n: u64 = encode_c1_s1_slice(mut fp9_sl, 0u64, 77u32, 0x8000_0702u32, parsed.c1.random)?
+    assert n == HANDSHAKE_PACKET_SIZE
+    assert (try parse_c1_s1(fp9.view_of(), true)) is .Err(.NonZeroHandshakeField { value: 0x8000_0702u32 })
+    let lenient: HandshakeC1S1View = parse_c1_s1(fp9.view_of(), false)?
+    assert lenient.zero_or_version == 0x8000_0702u32
+
+    // Combined S0+S1+S2 parser
+    let s012: Vec<u8> = Vec.with_capacity(HANDSHAKE_S0_S1_S2_SIZE)
+    vec_push_slice(mut s012, c0_c1.view_of())
+    vec_push_slice(mut s012, s2.view_of())
+    let v012: HandshakeS0S1S2View = parse_s0_s1_s2(s012.view_of(), true)?
+    assert v012.s0.version == 3u8
+    assert v012.s1.timestamp == 12345u32
+    assert v012.s2.time2 == 12399u32
+}
+
+test "handshake_simple_client_server_state_machine" {
+    let client: SimpleHandshake = SimpleHandshake.with_strict_zero(.Client, 100u32, 0xAAAAu64, true)
+    let server: SimpleHandshake = SimpleHandshake.with_strict_zero(.Server, 200u32, 0xBBBBu64, true)
+
+    let c0_c1: Vec<u8> = client.generate_p0_p1()?
+    assert c0_c1.len() == HANDSHAKE_C0_C1_SIZE
+
+    // Feed C0+C1 to server in two fragments
+    let s_step1: HandshakeStep = server.process_bytes(c0_c1.view_of()[0u64..100u64], 205u32)?
+    let s_out1: Vec<u8> = match s_step1 {
+        .InProgress { response } => move response,
+        .Completed { .. } => { assert false; return }
+    }
+    // Server emitted S0+S1 immediately on first process_bytes
+    assert s_out1.len() == HANDSHAKE_C0_C1_SIZE
+
+    let s_step2: HandshakeStep = server.process_bytes(c0_c1.view_of()[100u64..HANDSHAKE_C0_C1_SIZE], 205u32)?
+    let s_out2: Vec<u8> = match s_step2 {
+        .InProgress { response } => move response,
+        .Completed { .. } => { assert false; return }
+    }
+    // Server emitted S2 once full C1 arrived
+    assert s_out2.len() == HANDSHAKE_PACKET_SIZE
+
+    // Client receives S0+S1+S2 plus 4 trailing RTMP chunk bytes
+    let s_all: Vec<u8> = Vec.new()
+    vec_push_slice(mut s_all, s_out1.view_of())
+    vec_push_slice(mut s_all, s_out2.view_of())
+    s_all.push(0x02u8); s_all.push(0x00u8); s_all.push(0x00u8); s_all.push(0x01u8)
+
+    let c_step: HandshakeStep = client.process_bytes(s_all.view_of(), 110u32)?
+    let c2: Vec<u8> = match c_step {
+        .Completed { response, leftover } => {
+            assert leftover.len() == 4u64
+            assert leftover[0u64] == 0x02u8 && leftover[3u64] == 0x01u8
+            move response
+        }
+        .InProgress { .. } => { assert false; return }
+    }
+    assert c2.len() == HANDSHAKE_PACKET_SIZE
+
+    // Server receives C2 -> Completed!
+    let s_final: HandshakeStep = server.process_bytes(c2.view_of(), 215u32)?
+    assert s_final is .Completed { .. }
+    assert client.stage is .Completed
+    assert server.stage is .Completed
+    assert (try server.process_bytes([0u8], 220u32)) is .Err(.HandshakeInvalidState)
+}
+
+// ---------------------------------------------------------------------------
+// Basic Header & Timestamp Tests
+// ---------------------------------------------------------------------------
+
+test "basic_header_1b_2b_3b_csid_roundtrip" {
+    let csids: [u32; 8] = [2u32, 63u32, 64u32, 319u32, 320u32, 500u32, 50000u32, 65599u32]
+    let lens: [u8; 8] = [1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8]
+    let f: u8 = 0u8
+    while f < 4u8 {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let out: Vec<u8> = Vec.new()
+            write_basic_header(mut out, f, csids[i])?
+            assert out.len() == lens[i].to_u64()
+            let c: Cursor = Cursor.new(out.view_of())
+            let bh: ChunkBasicHeader = parse_basic_header(mut c)?
+            assert bh.fmt == f
+            assert bh.csid == csids[i]
+            assert bh.byte_len == lens[i]
+            assert c.is_empty()
+
+            let sl: [u8; 3] = [0u8, 0u8, 0u8]
+            let wn: u64 = write_basic_header_slice(mut sl, 0u64, f, csids[i])?
+            assert wn == out.len()
+            assert slice_eq(out.view_of(), sl[0u64..wn])
+            i += 1u64
+        }
+        f += 1u8
+    }
+
+    let bad: Vec<u8> = Vec.new()
+    assert (try write_basic_header(mut bad, 0u8, 0u32)) is .Err(.InvalidCsid { csid: 0u32 })
+    assert (try write_basic_header(mut bad, 0u8, 1u32)) is .Err(.InvalidCsid { csid: 1u32 })
+    assert (try write_basic_header(mut bad, 0u8, 65600u32)) is .Err(.InvalidCsid { csid: 65600u32 })
+}
+
+test "rtmp_timestamp_wrapping_and_adjacency" {
+    let t1: RtmpTimestamp = RtmpTimestamp.new(std.u32.MAX)
+    assert t1.add(60u32).value == 59u32
+    let t0: RtmpTimestamp = RtmpTimestamp.new(0u32)
+    assert t0.sub(50u32).value == std.u32.MAX - 49u32
+
+    // Modular adjacency: 10000 is AFTER 4_000_000_000 (wrapped around 2^32)
+    let a: RtmpTimestamp = RtmpTimestamp.new(10_000u32)
+    let b: RtmpTimestamp = RtmpTimestamp.new(4_000_000_000u32)
+    let c: RtmpTimestamp = RtmpTimestamp.new(3_000_000_000u32)
+    assert a.cmp_adjacent(b) is .Greater
+    assert c.cmp_adjacent(b) is .Less
+    assert a.cmp_adjacent(a) is .Equal
+}
+
+// ---------------------------------------------------------------------------
+// Chunk Serializer & Deserializer Tests
+// ---------------------------------------------------------------------------
+
+test "chunk_fmt0_fmt1_fmt2_fmt3_compression_roundtrip" {
+    let ser: ChunkSerializer = ChunkSerializer.new()
+    // Msg 1: Fmt 0 on CSID 6
+    let b1: Vec<u8> = ser.serialize_on_csid(6u32, 50u8, 72u32, 12u32, [1u8, 2u8, 3u8, 4u8], false)?
+    assert (b1[0u64] >> 6u8) == 0u8
+    // Msg 2: different type_id & len, same stream -> Fmt 1
+    let b2: Vec<u8> = ser.serialize_on_csid(6u32, 51u8, 82u32, 12u32, [5u8, 6u8, 7u8], false)?
+    assert (b2[0u64] >> 6u8) == 1u8
+    // Msg 3: same stream/type/len, new delta (11 != 10) -> Fmt 2
+    let b3: Vec<u8> = ser.serialize_on_csid(6u32, 51u8, 93u32, 12u32, [8u8, 9u8, 10u8], false)?
+    assert (b3[0u64] >> 6u8) == 2u8
+    // Msg 4: same stream/type/len AND same delta (11 == 11) -> Fmt 3!
+    let b4: Vec<u8> = ser.serialize_on_csid(6u32, 51u8, 104u32, 12u32, [11u8, 12u8, 13u8], false)?
+    assert (b4[0u64] >> 6u8) == 3u8
+    assert b4.len() == 4u64 // 1B basic header + 3B payload
+
+    let wire: Vec<u8> = Vec.new()
+    vec_push_slice(mut wire, b1.view_of())
+    vec_push_slice(mut wire, b2.view_of())
+    vec_push_slice(mut wire, b3.view_of())
+    vec_push_slice(mut wire, b4.view_of())
+
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    let pos: u64 = 0u64
+    let .Some(m1) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m2) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m3) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m4) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    assert des.read_next_message(wire.view_of(), mut pos)? is .None
+    assert pos == wire.len()
+
+    assert m1.timestamp == 72u32 && m1.type_id == 50u8 && m1.message_stream_id == 12u32 && slice_eq(m1.payload.view_of(), [1u8, 2u8, 3u8, 4u8])
+    assert m2.timestamp == 82u32 && m2.type_id == 51u8 && m2.message_stream_id == 12u32 && slice_eq(m2.payload.view_of(), [5u8, 6u8, 7u8])
+    assert m3.timestamp == 93u32 && m3.type_id == 51u8 && slice_eq(m3.payload.view_of(), [8u8, 9u8, 10u8])
+    assert m4.timestamp == 104u32 && m4.type_id == 51u8 && slice_eq(m4.payload.view_of(), [11u8, 12u8, 13u8])
+}
+
+test "chunk_extended_timestamps_fmt0_1_2_3" {
+    let ser: ChunkSerializer = ChunkSerializer.with_chunk_size(4u32)?
+    let p_big: [u8; 10] = [10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8]
+
+    // Fmt 0 with extended timestamp >= 0xFFFFFF spanning 3 chunks (4+4+2) -> Fmt 3 continuations carry ext ts
+    let b1: Vec<u8> = ser.serialize_on_csid(4u32, 9u8, 16_777_216u32, 1u32, p_big, false)?
+    // Fmt 1 with extended delta 16_777_220 spanning 2 chunks (4+2)
+    let b2: Vec<u8> = ser.serialize_on_csid(4u32, 8u8, 33_554_436u32, 1u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8], false)?
+    // Fmt 2 with extended delta 16_777_225
+    let b3: Vec<u8> = ser.serialize_on_csid(4u32, 8u8, 50_331_661u32, 1u32, [6u8, 5u8, 4u8, 3u8, 2u8, 1u8], false)?
+    // Fmt 3 new message with identical extended delta 16_777_225
+    let b4: Vec<u8> = ser.serialize_on_csid(4u32, 8u8, 67_108_886u32, 1u32, [9u8, 8u8, 7u8, 6u8, 5u8, 4u8], false)?
+    assert (b4[0u64] >> 6u8) == 3u8
+
+    let wire: Vec<u8> = Vec.new()
+    vec_push_slice(mut wire, b1.view_of())
+    vec_push_slice(mut wire, b2.view_of())
+    vec_push_slice(mut wire, b3.view_of())
+    vec_push_slice(mut wire, b4.view_of())
+
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    des.set_max_chunk_size(4u32)?
+    let pos: u64 = 0u64
+    let .Some(m1) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m2) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m3) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    let .Some(m4) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    assert pos == wire.len()
+
+    assert m1.timestamp == 16_777_216u32 && slice_eq(m1.payload.view_of(), p_big)
+    assert m2.timestamp == 33_554_436u32 && m2.type_id == 8u8 && m2.payload.len() == 6u64
+    assert m3.timestamp == 50_331_661u32 && m3.payload[0u64] == 6u8
+    assert m4.timestamp == 67_108_886u32 && m4.payload[0u64] == 9u8
+}
+
+test "chunk_dynamic_set_chunk_size_and_multi_chunk_reassembly" {
+    let ser: ChunkSerializer = ChunkSerializer.new()
+    // 1) 300B message at default 128B chunk size (3 chunks: 128 + 128 + 44)
+    let p1: Vec<u8> = Vec.with_capacity(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        p1.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let w1: Vec<u8> = ser.serialize_message(MSG_VIDEO, 1000u32, 1u32, p1.view_of(), false)?
+    // 2) SetChunkSize(4096)
+    let w2: Vec<u8> = ser.set_max_chunk_size(4096u32, 1000u32)?
+    // 3) 9000B keyframe at 4096B chunk size (3 chunks: 4096 + 4096 + 808)
+    let p3: Vec<u8> = Vec.with_capacity(9000u64)
+    let j: u64 = 0u64
+    while j < 9000u64 {
+        p3.push(((j * 7u64 + 3u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    let w3: Vec<u8> = ser.serialize_message(MSG_VIDEO, 1033u32, 1u32, p3.view_of(), false)?
+
+    let stream: Vec<u8> = Vec.new()
+    vec_push_slice(mut stream, w1.view_of())
+    vec_push_slice(mut stream, w2.view_of())
+    vec_push_slice(mut stream, w3.view_of())
+
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    let pos: u64 = 0u64
+    let scratch: Vec<u8> = Vec.new()
+
+    let .Some(h1) = des.read_next_into(stream.view_of(), mut pos, mut scratch)? else { assert false; return }
+    assert h1.type_id == MSG_VIDEO && h1.length == 300u32 && slice_eq(scratch.view_of(), p1.view_of())
+
+    let .Some(h2) = des.read_next_into(stream.view_of(), mut pos, mut scratch)? else { assert false; return }
+    assert h2.type_id == MSG_SET_CHUNK_SIZE
+    let new_sz: u32 = decode_set_chunk_size(scratch.view_of())?
+    assert new_sz == 4096u32
+    des.set_max_chunk_size(new_sz)?
+
+    let .Some(h3) = des.read_next_into(stream.view_of(), mut pos, mut scratch)? else { assert false; return }
+    assert h3.type_id == MSG_VIDEO && h3.timestamp == 1033u32 && h3.length == 9000u32
+    assert slice_eq(scratch.view_of(), p3.view_of())
+    assert pos == stream.len()
+}
+
+test "chunk_interleaved_multi_csid_reassembly" {
+    // Manually interleave chunks of 3 concurrent multi-chunk messages across CSIDs 4, 5, and 500 (3B CSID!)
+    let wire: Vec<u8> = Vec.new()
+    // Chunk size = 4 bytes
+    // CSID 4 (video, 10B): first 4B
+    write_basic_header(mut wire, 0u8, 4u32)?
+    wire.push(0u8); wire.push(0u8); wire.push(10u8) // ts=10
+    wire.push(0u8); wire.push(0u8); wire.push(10u8) // len=10
+    wire.push(MSG_VIDEO)
+    wire.push(1u8); wire.push(0u8); wire.push(0u8); wire.push(0u8) // stream 1 LE
+    vec_push_slice(mut wire, [0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8])
+
+    // CSID 500 (custom, 6B, 3B basic header): first 4B
+    write_basic_header(mut wire, 0u8, 500u32)?
+    wire.push(0u8); wire.push(0u8); wire.push(20u8)
+    wire.push(0u8); wire.push(0u8); wire.push(6u8)
+    wire.push(MSG_AUDIO)
+    wire.push(2u8); wire.push(0u8); wire.push(0u8); wire.push(0u8)
+    vec_push_slice(mut wire, [0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8])
+
+    // CSID 4 continuation: next 4B
+    write_basic_header(mut wire, 3u8, 4u32)?
+    vec_push_slice(mut wire, [0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8])
+
+    // CSID 500 completion: last 2B
+    write_basic_header(mut wire, 3u8, 500u32)?
+    vec_push_slice(mut wire, [0xB4u8, 0xB5u8])
+
+    // CSID 4 completion: last 2B
+    write_basic_header(mut wire, 3u8, 4u32)?
+    vec_push_slice(mut wire, [0xA8u8, 0xA9u8])
+
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    des.set_max_chunk_size(4u32)?
+    let pos: u64 = 0u64
+
+    // CSID 500 completes FIRST!
+    let .Some(m1) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    assert m1.csid == 500u32 && m1.timestamp == 20u32 && m1.message_stream_id == 2u32
+    assert slice_eq(m1.payload.view_of(), [0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8])
+
+    // CSID 4 completes SECOND!
+    let .Some(m2) = des.read_next_message(wire.view_of(), mut pos)? else { assert false; return }
+    assert m2.csid == 4u32 && m2.timestamp == 10u32 && m2.message_stream_id == 1u32
+    assert slice_eq(m2.payload.view_of(), [0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xA9u8])
+    assert pos == wire.len()
+
+    // Test Abort clearing a partial CSID buffer cleanly
+    let partial_only: Vec<u8> = Vec.new()
+    write_basic_header(mut partial_only, 0u8, 9u32)?
+    partial_only.push(0u8); partial_only.push(0u8); partial_only.push(1u8)
+    partial_only.push(0u8); partial_only.push(0u8); partial_only.push(8u8)
+    partial_only.push(MSG_VIDEO)
+    partial_only.push(1u8); partial_only.push(0u8); partial_only.push(0u8); partial_only.push(0u8)
+    vec_push_slice(mut partial_only, [1u8, 2u8, 3u8, 4u8])
+    let ppos: u64 = 0u64
+    assert des.read_next_message(partial_only.view_of(), mut ppos)? is .None
+    des.abort_chunk_stream(9u32)
+    // Now a fresh Fmt 0 on CSID 9 must succeed without InconsistentChunkContinuation
+    let fresh: Vec<u8> = Vec.new()
+    write_basic_header(mut fresh, 0u8, 9u32)?
+    fresh.push(0u8); fresh.push(0u8); fresh.push(2u8)
+    fresh.push(0u8); fresh.push(0u8); fresh.push(2u8)
+    fresh.push(MSG_VIDEO)
+    fresh.push(1u8); fresh.push(0u8); fresh.push(0u8); fresh.push(0u8)
+    vec_push_slice(mut fresh, [9u8, 9u8])
+    let fpos: u64 = 0u64
+    let .Some(m3) = des.read_next_message(fresh.view_of(), mut fpos)? else { assert false; return }
+    assert slice_eq(m3.payload.view_of(), [9u8, 9u8])
+}
+
+test "chunk_incremental_byte_by_byte_streaming" {
+    let ser: ChunkSerializer = ChunkSerializer.with_chunk_size(16u32)?
+    let wire: Vec<u8> = Vec.new()
+    ser.serialize_on_csid_into(mut wire, 4u32, MSG_VIDEO, 100u32, 1u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8], false)?
+    ser.serialize_on_csid_into(mut wire, 5u32, MSG_AUDIO, 123u32, 1u32, [0xAFu8, 0x01u8, 0x55u8], false)?
+
+    let des: ChunkDeserializer = ChunkDeserializer.new()
+    des.set_max_chunk_size(16u32)?
+    let got: Vec<RawRtmpMessage> = Vec.new()
+    let i: u64 = 0u64
+    while i < wire.len() {
+        des.push_bytes(wire.view_of()[i..i + 1u64])
+        loop {
+            let .Some(m) = des.next_message()? else { break }
+            got.push(move m)
+        }
+        i += 1u64
+    }
+    assert des.buffered_bytes() == 0u64
+    assert got.len() == 2u64
+    assert got[0u64].payload.len() == 20u64 && got[0u64].payload[19u64] == 20u8
+    assert got[1u64].type_id == MSG_AUDIO && got[1u64].timestamp == 123u32
+}
+
+test "chunk_anti_dos_limits_and_errors" {
+    let lim: Limits = Limits {
+        max_message_bytes: 32u32,
+        max_csids: 2u32,
+        max_amf_depth: 8u8,
+        max_amf_elements: 16u32,
+        max_amf_string_bytes: 64u32,
+        max_chunk_size: 1024u32,
+    }
+    let des: ChunkDeserializer = ChunkDeserializer.with_limits(lim)
+    assert (try des.set_max_chunk_size(0u32)) is .Err(.InvalidChunkSize { size: 0u32 })
+    assert (try des.set_max_chunk_size(0x8000_0000u32)) is .Err(.InvalidChunkSize { .. })
+    assert (try des.set_max_chunk_size(2048u32)) is .Err(.InvalidChunkSize { size: 2048u32 })
+
+    // Fmt 1 without prior Fmt 0 on CSID 7
+    let no_prev: [u8; 8] = [0x47u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 8u8]
+    let p0: u64 = 0u64
+    assert (try des.read_next_message(no_prev, mut p0)) is .Err(.NoPreviousChunkHeader { csid: 7u32 })
+
+    // Oversized message length (64 > max_message_bytes 32)
+    let too_big: [u8; 12] = [0x04u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 9u8, 0u8, 0u8, 0u8, 0u8]
+    let p1: u64 = 0u64
+    assert (try des.read_next_message(too_big, mut p1)) is .Err(.MessageTooLarge { length: 64u64, limit: 32u64 })
+
+    // Too many CSIDs (> 2)
+    let ser: ChunkSerializer = ChunkSerializer.new()
+    let m_a: Vec<u8> = ser.serialize_on_csid(2u32, 3u8, 0u32, 0u32, [0u8, 0u8, 0u8, 1u8], true)?
+    let m_b: Vec<u8> = ser.serialize_on_csid(3u32, 3u8, 0u32, 0u32, [0u8, 0u8, 0u8, 2u8], true)?
+    let m_c: Vec<u8> = ser.serialize_on_csid(4u32, 3u8, 0u32, 0u32, [0u8, 0u8, 0u8, 3u8], true)?
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    let pc: u64 = 0u64
+    let _ = des.read_next_message(m_a.view_of(), mut pa)?
+    let _ = des.read_next_message(m_b.view_of(), mut pb)?
+    assert (try des.read_next_message(m_c.view_of(), mut pc)) is .Err(.TooManyChunkStreams { .. })
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_chunk_walk(stream: [u8]) -> (u64, u64) fails { RtmpError } {
+    let it: ChunkFrameIter = ChunkFrameIter.new(stream)
+    let chunks: u64 = 0u64
+    let bytes_acc: u64 = 0u64
+    loop {
+        let .Some(ch) = it.next()? else { break }
+        chunks += 1u64
+        bytes_acc = bytes_acc + ch.payload.len() + ch.timestamp.to_u64()
+        if ch.type_id == MSG_SET_CHUNK_SIZE && ch.is_single_chunk {
+            let sz: u32 = decode_set_chunk_size(ch.payload)?
+            it.set_max_chunk_size(sz)?
+        }
+    }
+    (chunks, bytes_acc)
+}
+
+test "chunk_frame_iter_zero_alloc_fast_path" {
+    let ser: ChunkSerializer = ChunkSerializer.new()
+    let stream: Vec<u8> = Vec.new()
+    let scs: Vec<u8> = ser.set_max_chunk_size(64u32, 0u32)?
+    vec_push_slice(mut stream, scs.view_of())
+    let big: Vec<u8> = Vec.filled(150u64, 0x5Au8)
+    ser.serialize_on_csid_into(mut stream, 4u32, MSG_VIDEO, 33u32, 1u32, big.view_of(), false)?
+    ser.serialize_on_csid_into(mut stream, 4u32, MSG_VIDEO, 66u32, 1u32, big.view_of(), false)?
+    ser.serialize_on_csid_into(mut stream, 4u32, MSG_VIDEO, 99u32, 1u32, big.view_of(), false)?
+
+    let (chunks, acc) = zero_alloc_chunk_walk(stream.view_of())?
+    // 1 SetChunkSize + 3 messages * 3 chunks each (64+64+22) = 10 chunks
+    assert chunks == 10u64
+    assert acc != 0u64
+}

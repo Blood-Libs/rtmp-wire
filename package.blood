@@ -1,0 +1,27 @@
+/// Pure Blood Adobe RTMP 1.0 Sans-I/O binary wire codec & complete AMF0/AMF3
+/// serialization codec over `[u8]`:
+/// - Complete AMF0 codec (all 18 markers: Number, Boolean, String, Object, Null,
+///   Undefined, Reference, EcmaArray, ObjectEnd, StrictArray, Date, LongString,
+///   Unsupported, XmlDocument, TypedObject, AvmPlusObject -> AMF3) with `MAX_DEPTH = 32`
+///   anti-DoS, canonical `encode_amf0`, and zero-alloc `Amf0Cursor` / `Amf0ValueView`.
+/// - Complete AMF3 codec (U29 variable-length integer, Undefined, Null, False, True,
+///   signed 29-bit Integer, Double, String with reference table, XmlDoc/Xml, Date,
+///   Array associative+dense, Object with traits/object reference tables, ByteArray).
+/// - RTMP 1.0 Handshake codec (`C0/S0`, `C1/S1` 1536B, `C2/S2` 1536B, simple handshake
+///   generation & validation state machine).
+/// - RTMP Chunk Stream demuxer (`ChunkDeserializer`, per-CSID reusable buffers,
+///   dynamic `max_chunk_size`, multi-chunk reassembly, Fmt 0/1/2/3, 1/2/3-byte CSID,
+///   extended timestamps, anti-DoS caps), canonical `ChunkSerializer` (Fmt 0/1/2/3
+///   header compression), and zero-alloc `ChunkFrameIter` (`@budget(max_heap_allocs: 0)`).
+/// - All RTMP 1.0 message types (SetChunkSize, Abort, Acknowledgement, UserControl,
+///   WindowAcknowledgementSize, SetPeerBandwidth, AudioData + FLV/E-RTMP header parser,
+///   VideoData + FLV/AVC/E-RTMP FourCC header parser, AMF0/AMF3 Data & Command,
+///   Aggregate zero-alloc iterator).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rtmp_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
