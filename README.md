@@ -145,6 +145,27 @@ let _ = msg.type_id()
 | High-Level `ClientSession` / `ServerSession` FSM | Out of scope (v0.1) | `rtmp_wire` is a focused Sans-I/O wire framing & serialization codec (`caps: []`) |
 | AMF3 Externalizable / Vector / Dictionary | Out of scope (v0.1) | Externalizable objects return `ExternalizableAmf3Unsupported`; Vector/Dictionary markers (`0x0D..=0x11`) return `UnknownAmf3Marker` |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rml_rtmp` 0.8.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`7696946711276235616`), ABBA interleaving, and `5×` liveness gates. Full harness and all 206 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 203-rtmp-wire Benchmark Workload (Adobe RTMP 1.0 Chunk Stream & AMF0 Wire Protocol)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.182 ms/call | 0.227 ms/call | **Blood 1.25× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1872 KiB | 2440 KiB | -23% |
+| **Native ELF binary** (stripped release) | 162.6 KiB | 332.6 KiB | -51% |
+| **Release build time** (cold) | 2.3s | 7.4s | 3.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.183 ms/call | 0.247 ms/call | **Blood 1.35× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 32.0 KiB / **12.1 KiB** | 50.8 KiB / 19.4 KiB | -38% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 26.2 KiB / **10.6 KiB** | 43.7 KiB / 19.1 KiB | -44% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0` (1.07s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.25× faster natively** (`0.182 ms` vs `0.227 ms`) and **Blood is 1.35× faster in WASM32** (-44% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -23% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the MIT License (`LICENSE`). See `NOTICE.md` for upstream attributions.
