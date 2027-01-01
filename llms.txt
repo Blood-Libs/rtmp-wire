@@ -25,3 +25,6 @@
 - `error.blood` (558 LOC, 21 pub fn, 11 pub types)
 - `handshake.blood` (400 LOC, 12 pub fn, 14 pub types)
 - `message.blood` (976 LOC, 13 pub fn, 39 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
