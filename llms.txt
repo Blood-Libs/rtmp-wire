@@ -1,0 +1,27 @@
+# rtmp-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Adobe RTMP 1.0 live-streaming wire codec: Chunk Stream (Fmt 0-3, extended timestamps), Handshake, all 16 message types & AMF0/AMF3
+
+- Version: v0.1.0
+- Package name: rtmp_wire
+- Install: `blood pkg add github:Blood-Libs/rtmp-wire@v0.1.0 --name rtmp_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/rtmp-wire
+- Docs: https://blood-libs.github.io/rtmp-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.182 ms vs Rust 0.227 ms (1.25x Rust/Blood)
+- WASM32: Blood 0.183 ms vs Rust 0.247 ms
+- Native ELF: Blood 162.6 KiB vs Rust 332.6 KiB (-51%)
+- Peak RSS: Blood 1872 KiB vs Rust 2440 KiB (-23%)
+
+## Modules (6 source files, 6041 LOC, 70 pub fn)
+- `amf0.blood` (918 LOC, 10 pub fn, 25 pub types)
+- `amf3.blood` (870 LOC, 10 pub fn, 26 pub types)
+- `chunk.blood` (922 LOC, 4 pub fn, 8 pub types)
+- `error.blood` (558 LOC, 21 pub fn, 11 pub types)
+- `handshake.blood` (400 LOC, 12 pub fn, 14 pub types)
+- `message.blood` (976 LOC, 13 pub fn, 39 pub types)
